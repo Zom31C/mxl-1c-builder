@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mxlbuilder": {
+      "command": "python",
+      "args": ["-m", "mxlbuilder.server"]
+    }
+  }
+}

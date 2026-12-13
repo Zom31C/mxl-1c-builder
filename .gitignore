@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Test / oracle artifacts
+.testib/
+testib/
+.oracle/
+.pytest_cache/
+ib_*.log
+.testib_*.log
+
+# OS / editor
+.vscode/
+.idea/
+*.swp
+
+# Generated examples / layouts (binary/XML artifacts are not committed)
+examples/_out/
+*.mxl
+*.xml

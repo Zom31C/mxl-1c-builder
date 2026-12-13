@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mxlbuilder"
+version = "0.1.0"
+description = "Build 1C MXL spreadsheet layouts (print forms) from Excel/Markdown/Word/HTML with parameters, via MCP stdio for LLMs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["1c", "mxl", "spreadsheet", "print-form", "mcp", "llm", "docx", "xlsx", "template"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "lxml>=4.9",
+    "openpyxl>=3.1",
+    "python-docx>=1.1",
+    "mcp>=1.2",
+]
+
+[project.urls]
+Repository = "https://github.com/Zom31C/mxl-1c-builder"
+Issues = "https://github.com/Zom31C/mxl-1c-builder/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+mxlbuilder = "mxlbuilder.cli:main"
+mxlbuilder-server = "mxlbuilder.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mxlbuilder = ["py.typed"]

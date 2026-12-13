@@ -1,0 +1,17 @@
+{
+  "columns": 5,
+  "defaultFont": {"face": "Arial", "size": 10},
+  "fonts": {"title": {"face": "Arial", "size": 14, "bold": true}},
+  "styles": {
+    "header": {"font": "title", "hAlign": "Center", "border": "Solid", "backColor": "#E0E0E0"},
+    "cell": {"border": "Solid", "wrap": true}
+  },
+  "columnWidths": {"0": 40, "1": 160, "2-4": 80},
+  "rows": [
+    {"height": 40, "cells": [{"text": "Накладная № [Номер]", "style": "header", "merge": 4}]},
+    {"cells": [{"text": "Товар", "style": "header"}, {"text": "Кол-во", "style": "header"}, {"text": "Сумма", "style": "header"}]},
+    {"cells": [{"parameter": "Товар", "style": "cell"}, {"parameter": "Количество", "style": "cell"}, {"parameter": "Сумма", "style": "cell"}]}
+  ],
+  "areas": {"Заголовок": {"rows": [0, 0]}, "ШапкаТаблицы": {"rows": [1, 1]}, "Строка": {"rows": [2, 2]}},
+  "print": {"orientation": "Portrait", "paper": 9}
+}
