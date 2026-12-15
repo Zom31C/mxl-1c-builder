@@ -8,11 +8,12 @@ only the relevant variant's areas (different column counts / headers).
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Optional, Union
 
 from ..model import (
-    Area, Cell, ColumnSet, Document, Font, Format, Line, Merge, NamedItem, Row,
+    Area, ColumnSet, Document, Format, Merge, NamedItem, Row,
 )
 
 
@@ -62,17 +63,16 @@ def _merge_into(target: Document, src: Document, columns_id: Optional[str],
         nr = Row(index=r.index + row_offset, index_to=(r.index_to + row_offset if r.index_to is not None else None),
                  f=rf(r.f), columns_id=columns_id, empty=r.empty)
         for col, cell in r.cells:
-            nc = Cell(f=rf(cell.f), tl=cell.tl, tfl=cell.tfl, parameter=cell.parameter,
-                      detail_parameter=cell.detail_parameter, picture_parameter=cell.picture_parameter,
-                      value=cell.value, default=cell.default, r=cell.r, control=cell.control,
-                      note=cell.note)
+            nc = deepcopy(cell)
+            nc.f = rf(cell.f)
             nr.cells.append((col, nc))
         target.rows.append(nr)
         added = max(added, r.index + 1)
 
     # merges
     for m in src.merges:
-        target.merges.append(Merge(r=m.r + row_offset, c=m.c, h=m.h, w=m.w, columns_id=columns_id))
+        target.merges.append(Merge(r=m.r + row_offset if m.r >= 0 else -1, c=m.c,
+                                   h=m.h, w=m.w, columns_id=columns_id))
     for vu in src.vertical_unmerges:
         from ..model import VerticalUnmerge
         target.vertical_unmerges.append(VerticalUnmerge(r=vu.r + row_offset, c=vu.c, w=vu.w, h=vu.h))
@@ -97,9 +97,14 @@ def _merge_into(target: Document, src: Document, columns_id: Optional[str],
 def merge_documents(docs: list[Document], names: Optional[list[str]] = None,
                     shared_header: bool = False) -> Document:
     """Stack variant documents vertically, each with its own columnSet + areas."""
-    names = names or [f"Вариант{i + 1}" for i in range(len(docs))]
+    if names is None:
+        names = [f"Вариант{i + 1}" for i in range(len(docs))]
+    if len(names) != len(docs) or not docs:
+        raise ValueError("provide exactly one name per document and at least one document")
+    if len({n.casefold() for n in names}) != len(names):
+        raise ValueError("variant names must be unique")
     target = Document()
-    target.languages = docs[0].languages if docs else target.languages
+    target.languages = deepcopy(docs[0].languages)
     target.template_mode = True
     # main column set = widest variant (for shared content)
     maxcols = max((d.column_sets[0].size if d.column_sets else 0) for d in docs) if docs else 0

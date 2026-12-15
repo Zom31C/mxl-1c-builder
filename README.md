@@ -11,7 +11,7 @@ Python-библиотека и CLI.
 - **Лицензия:** [MIT](LICENSE)
 - **Установка:** [docs/INSTALL.md](docs/INSTALL.md)
 - **Использование (CLI / Python API / DSL):** [docs/USAGE.md](docs/USAGE.md)
-- **MCP-сервер для LLM (22 инструмента):** [docs/MCP.md](docs/MCP.md)
+- **MCP-сервер для LLM (24 инструмента)** — [docs/MCP.md](docs/MCP.md)
 
 ---
 
@@ -19,8 +19,7 @@ Python-библиотека и CLI.
 
 - **Чтение/запись обеих сериализаций MXL**: бинарный `.mxl` (MOXCEL8) и XML `Template.xml`
   (выгрузка конфигурации). XML-кодек **побайтово воспроизводит** платформенную выгрузку;
-  бинарный кодек обеспечивает **полный lossless round-trip** (binary → модель → binary,
-  0 расхождений на корпусе реальных макетов), результат читается самой платформой.
+  при повторной записи 19 бинарных макетов совпали разобранные записи, и 1С открыла все копии.
 - **Конвертеры**: Excel (openpyxl), Markdown, Word (python-docx), HTML (lxml) → MXL.
   Word — с сохранением inline-форматирования (rich-text `tfl`: bold/italic/underline/font/size/color).
 - **Параметры и области**: `{Имя}` → ячейка-параметр, `[Имя]` → шаблон; авто-параметризация,
@@ -30,7 +29,8 @@ Python-библиотека и CLI.
 - **Несколько Word-вариантов → один MXL**: у каждого варианта своя раскладка колонок
   (`columnSets`) и области с префиксом; в 1С выводятся выборочно.
 - **Lossless-правка** существующих MXL/XML точечными операциями.
-- **MCP stdio-сервер**: 22 инструмента для сборки/инспекции/параметризации/конвертации/верификации.
+- **Заполнение из JSON** поддерживает общие параметры, проверку данных и повторение именованных областей строк.
+- **MCP stdio-сервер** предоставляет 24 инструмента для сборки, правки, заполнения и проверки макетов.
 
 ## Быстрый старт
 
@@ -56,6 +56,19 @@ b.save("layout.mxl")             # или layout.xml (Template.xml)
 
 Подробный порядок установки (включая настройку MCP-клиента и опциональную верификацию
 платформой 1С) — в [docs/INSTALL.md](docs/INSTALL.md).
+
+Для заполнения счёта с двумя позициями используйте [макет](examples/invoice.json) и [данные](examples/invoice-data.json).
+
+```bash
+mxlbuilder build examples/invoice.json invoice.mxl
+mxlbuilder check-data invoice.mxl --data examples/invoice-data.json
+mxlbuilder fill invoice.mxl invoice-filled.mxl --data examples/invoice-data.json
+mxlbuilder preview invoice-filled.mxl --html invoice-filled.html
+```
+
+Для старого бинарного макета, в котором 1С не распознаёт параметры, пересоберите файл из источника.
+Команда `mxlbuilder add-parameters old.mxl --auto --output repaired.mxl` даёт копию с обновлённой
+авторазметкой. Результаты проверок и ограничения описаны в [отчёте ревью](REVIEW.md).
 
 ## Чем MXL отличается от xlsx / docx / html
 
@@ -89,10 +102,12 @@ src/mxlbuilder/
   dsl_cc.py       совместимость с DSL cc-1c-skills
   convert/        xlsx / markdown / docx / html / word (rich-text) / merge (варианты)
   parameters.py   параметры, области, preview
+  fill.py         проверка данных, подстановка и повторение областей Rows
+  validation.py   общая проверка структуры макета
   edit.py         lossless-правка
   preview.py      HTML-превью
   verify_xlsx.py  round-trip и платформенная верификация
-  server.py       MCP stdio (22 инструмента)
+  server.py       MCP stdio (24 инструмента)
   cli.py          CLI
 tests/            pytest (синтетический набор; корпусные тесты — при наличии фикстур)
 docs/             установка, использование, MCP
@@ -119,8 +134,8 @@ examples/         примеры DSL и quickstart
 непривязанные объединения (`r=-1`/`c=-1`); параметры, шаблоны `tfl`, области, раскладки колонок.
 
 Оставшиеся ограничения (XML-путь `Template.xml` сохраняет их на 100% побайтово):
-- **рисунки поверх сетки** (`drawing`) и **примечания** (`note`): сохраняются побайтово при
-  read→write бинарника, но не кодируются из XML/Builder;
+- **рисунки поверх сетки** (`drawing`) и **примечания** (`note`) сохраняются как исходные записи
+  при повторной записи бинарника. Создание этих объектов в бинарном файле из XML или Builder ограничено.
 - **пользовательские стили цвета по имени** (`style:ИмяКонфигурации`): XML хранит имя,
   бинарник — GUID стиля из метаданных конфигурации; для XML→binary нужна карта имя→GUID.
 

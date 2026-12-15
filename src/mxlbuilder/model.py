@@ -13,7 +13,7 @@ Conventions (match the platform):
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 # Canonical order of tags inside <format> (verified on the ERP corpus,
@@ -138,6 +138,8 @@ class Cell:
     typed: Optional[tuple[str, object]] = None  # {"S", str} / {"N", number} / ...
     ref: Optional[str] = None  # decryption reference address
     ref_guid: Optional[str] = None  # type GUID of the decryption reference
+    binary_note: Optional[list] = None  # marker 32, including anchor/format data
+    binary_control: Optional[list] = None  # marker 1, embedded control payload
 
     def text(self, lang: str = "ru") -> str:
         src = self.tl if self.tl is not None else self.tfl
@@ -157,7 +159,8 @@ class Cell:
             and self.detail_parameter is None and self.picture_parameter is None
             and self.value is None and self.default is None and self.r is None
             and self.control is None and self.note is None
-            and self.typed is None and self.ref is None
+            and self.typed is None and self.ref is None and self.binary_note is None
+            and self.binary_control is None
         )
 
 
@@ -416,6 +419,20 @@ class Document:
         self.formats.append(fmt)
         return len(self.formats)
 
+    def derive_format(self, index: int, **changes) -> int:
+        """Create a variant without changing other users of a palette entry."""
+        base = self.format(index)
+        if index and base is None:
+            raise ValueError(f"unknown format index {index}")
+        fmt = Format(props=base.props.copy()) if base else Format()
+        for key, value in changes.items():
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            fmt.set(key, value if value is None or isinstance(value, dict) else str(value))
+        if base and base.props == fmt.props:
+            return index
+        return self.add_format(fmt) if fmt.props else 0
+
     def add_font(self, font: Font) -> int:
         for i, f in enumerate(self.fonts):
             if f == font:
@@ -443,14 +460,59 @@ class Document:
                 return r
         return None
 
+    def ensure_row(self, index: int) -> Row:
+        """Return a writable row, splitting compressed blank ranges on demand."""
+        if index < 0:
+            raise ValueError("row must be non-negative")
+        row = self.row(index)
+        if row is None:
+            row = Row(index=index)
+            self.rows.append(row)
+            self.rows.sort(key=lambda r: r.index)
+        elif row.index_to is not None:
+            parts = []
+            if row.index < index:
+                parts.append(replace(row, index_to=index - 1 if index - row.index > 1 else None))
+            target = replace(row, index=index, index_to=None, cells=list(row.cells))
+            parts.append(target)
+            if index < row.index_to:
+                parts.append(replace(row, index=index + 1,
+                                     index_to=row.index_to if row.index_to > index + 1 else None))
+            pos = self.rows.index(row)
+            self.rows[pos:pos + 1] = parts
+            row = target
+        row.empty = False
+        if index >= self.height:
+            self.height = self.vg_rows = index + 1
+            self.height_present = True
+        return row
+
+    def ensure_cell(self, row: int, col: int) -> Cell:
+        if col < 0:
+            raise ValueError("column must be non-negative")
+        r = self.ensure_row(row)
+        cs = next((cs for cs in self.column_sets if cs.id == r.columns_id), None)
+        if cs is None:
+            raise ValueError(f"unknown column set {r.columns_id}")
+        cs.size = max(cs.size, col + 1)
+        cell = r.cell(col)
+        if cell is None:
+            cell = Cell()
+            r.set_cell(col, cell)
+        return cell
+
     def named(self, name: str) -> Optional[NamedItem]:
         for n in self.named_items:
             if n.name == name:
                 return n
         return None
 
-    def parameters(self) -> list[str]:
-        """All parameter names used by cells (fillType=Parameter)."""
+    def parameters(self, *, include_templates: bool = False) -> list[str]:
+        """Return whole-cell parameters, optionally including inline placeholders."""
+        if include_templates:
+            from .parameters import cell_parameters
+            return list(dict.fromkeys(name for row in self.rows for _, cell in row.cells
+                                      for name in cell_parameters(self, cell)))
         out: list[str] = []
         seen: set[str] = set()
         for r in self.rows:

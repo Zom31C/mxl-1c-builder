@@ -8,7 +8,6 @@ the binary .mxl and the configuration-dump Template.xml serializations.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Optional
 
@@ -17,7 +16,7 @@ try:  # mcp 2.x
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
 
-from . import read_document, write_document
+from . import read_document, write_document, check_data, fill_document
 from .builder import Builder, document_to_dict
 from .convert import from_xlsx, from_markdown, from_docx, from_html
 from . import parameters as P
@@ -32,7 +31,7 @@ def _save(doc, output: str) -> dict:
         "format": "mxl" if Path(output).suffix.lower() == ".mxl" else "xml",
         "rows": doc.height,
         "columns": doc.column_sets[0].size if doc.column_sets else 0,
-        "parameters": doc.parameters(),
+        "parameters": doc.parameters(include_templates=True),
         "areas": [n.name for n in doc.named_items],
     }
 
@@ -94,8 +93,9 @@ def mxl_edit(path: str, operations: list, output: Optional[str] = None) -> dict:
     operations: list of {op:...}. Ops: set_text/set_tfl/set_template/set_parameter
     {row,col,...}; set_format {row,col,props}; set_cell_font {row,col,face,size,bold,...};
     set_row_height {row,height}; add_area {name,rows|rect|columns,columns_id?};
-    remove_area {name}; rename_area {old,new}; add_merge {r,c,h,w};
-    set_column_width {col,width,columns_id?}; delete_row {row}; clear_cell {row,col}."""
+    remove_area {name}; rename_area/rename_parameter {old,new}; add_merge {r,c,h,w};
+    set_column_width {col,width,columns_id?}; delete_row {row,shift?} (shift=true
+    moves later rows and areas up); clear_cell {row,col}."""
     from .edit import edit_mxl
     return edit_mxl(path, operations, output)
 
@@ -156,42 +156,30 @@ def mxl_inspect(path: str) -> dict:
              "cols": [n.area.begin_column, n.area.end_column] if n.area else None}
             for n in doc.named_items
         ],
-        "parameters": doc.parameters(),
+        "parameters": doc.parameters(include_templates=True),
         "area_parameters": P.template_parameters(doc),
-        "parameter_map": _parameter_map(doc),
+        "parameter_map": P.parameter_map(doc),
         "merges": len(doc.merges),
         "drawings": len(doc.drawings),
     }
 
 
-def _parameter_map(doc) -> list:
-    """parameter -> source cells (row,col) and the area it belongs to (wiring map for 1C)."""
-    def area_of(row, col):
-        for ni in doc.named_items:
-            a = ni.area
-            if a is None:
-                continue
-            rok = a.begin_row < 0 or (a.begin_row <= row <= a.end_row)
-            cok = a.begin_column < 0 or (a.begin_column <= col <= a.end_column)
-            if a.type == "Rows" and rok:
-                return ni.name
-            if a.type == "Columns" and cok:
-                return ni.name
-            if a.type == "Rectangle" and rok and cok:
-                return ni.name
-        return None
-    out = {}
-    for r in doc.rows:
-        for col, c in r.cells:
-            names = []
-            if c.parameter:
-                names.append(c.parameter)
-            import re as _re
-            for m in _re.finditer(r"\[([A-Za-zА-Яа-яЁё_][\w.]*)\]", c.text()):
-                names.append(m.group(1))
-            for nm in names:
-                out.setdefault(nm, []).append({"row": r.index, "col": col, "area": area_of(r.index, col)})
-    return [{"parameter": k, "cells": v} for k, v in out.items()]
+@mcp.tool()
+def mxl_check_data(path: str, values: Optional[dict] = None, repeat: Optional[dict] = None) -> dict:
+    """Check global values and repeated Rows records before filling. Returns missing
+    and unused keys, zero-based record indices and the resulting number of rows."""
+    return check_data(read_document(path), values, repeat)
+
+
+@mcp.tool()
+def mxl_fill(path: str, output: str, values: Optional[dict] = None,
+             repeat: Optional[dict] = None) -> dict:
+    """Create a static .mxl/.xml copy. values supplies shared parameters. repeat
+    maps Rows names to lists of overrides, e.g. {"Строка":[{"Товар":"А"},{"Товар":"Б"}]}.
+    An empty list removes the section. Missing values prevent writing."""
+    from .fill import check_output
+    check_output(path, output)
+    return _save(fill_document(read_document(path), values, repeat), output)
 
 
 @mcp.tool()
@@ -227,12 +215,11 @@ def mxl_to_cc_dsl(path: str) -> dict:
 def mxl_preview_html(path: str, output: str, values: Optional[dict] = None) -> dict:
     """Render a visual HTML preview of the layout (fonts/borders/colors/merges/rich-text),
     optionally substituting parameter values. Open the .html to verify what you built."""
-    from .preview import render_html
+    from .preview import save_preview
     doc = read_document(path)
-    html_text = render_html(doc, values or {}, title=Path(path).stem)
-    Path(output).write_text(html_text, encoding="utf-8")
+    save_preview(doc, output, values, title=Path(path).stem)
     return {"output": str(Path(output).resolve()), "rows": doc.height,
-            "parameters": doc.parameters()}
+            "parameters": doc.parameters(include_templates=True)}
 
 
 @mcp.tool()
@@ -261,7 +248,7 @@ def mxl_add_parameters(path: str, output: Optional[str] = None,
     out = output or path
     write_document(doc, out)
     return {"output": str(Path(out).resolve()), "parameters_added": added,
-            "parameters": doc.parameters(), "areas": [n.name for n in doc.named_items]}
+            "parameters": doc.parameters(include_templates=True), "areas": [n.name for n in doc.named_items]}
 
 
 @mcp.tool()
@@ -275,9 +262,9 @@ def mxl_convert(path: str, output: str) -> dict:
 def mxl_preview(path: str, values: Optional[dict] = None, max_rows: int = 60) -> dict:
     """Render a plain-text preview grid of the layout with parameters substituted."""
     doc = read_document(path)
-    grid = P.preview(doc, values or {})
-    return {"grid": grid[:max_rows], "total_rows": len(grid),
-            "parameters": doc.parameters()}
+    grid = P.preview(doc, values or {}, max_rows)
+    return {"grid": grid, "total_rows": doc.height or max((r.index + 1 for r in doc.rows), default=0),
+            "parameters": doc.parameters(include_templates=True)}
 
 
 @mcp.tool()
@@ -303,53 +290,8 @@ def mxl_verify_platform(path: str, xlsx_output: Optional[str] = None) -> dict:
 @mcp.tool()
 def mxl_validate(path: str) -> dict:
     """Validate a layout: palette references, columnSet refs, area bounds, merge consistency."""
-    doc = read_document(path)
-    errors = []
-    warnings = []
-    nf = len(doc.formats)
-    nfont = len(doc.fonts)
-    nline = len(doc.lines)
-    set_ids = {cs.id for cs in doc.column_sets if cs.id}
-    for r in doc.rows:
-        if r.f > nf:
-            errors.append(f"row {r.index}: format {r.f} > palette {nf}")
-        if r.columns_id and r.columns_id not in set_ids:
-            errors.append(f"row {r.index}: unknown columnSet {r.columns_id}")
-        for col, c in r.cells:
-            if c.f > nf:
-                errors.append(f"cell ({r.index},{col}): format {c.f} > palette {nf}")
-            f = doc.format(c.f)
-            if f:
-                if "font" in f.props and int(f.props["font"]) >= nfont:
-                    errors.append(f"cell ({r.index},{col}): font ref {f.props['font']} >= {nfont}")
-                for side in ("leftBorder", "topBorder", "rightBorder", "bottomBorder", "border"):
-                    if side in f.props and int(f.props[side]) >= nline:
-                        errors.append(f"cell ({r.index},{col}): {side} ref {f.props[side]} >= {nline}")
-    for ni in doc.named_items:
-        a = ni.area
-        if a is None:
-            continue
-        if a.columns_id and a.columns_id not in set_ids:
-            errors.append(f"area {ni.name}: unknown columnSet {a.columns_id}")
-        if a.type in ("Rows", "Rectangle") and a.begin_row >= 0 and a.end_row >= 0 and a.begin_row > a.end_row:
-            warnings.append(f"area {ni.name}: beginRow {a.begin_row} > endRow {a.end_row}")
-        if a.type in ("Columns", "Rectangle") and a.begin_column >= 0 and a.end_column >= 0 and a.begin_column > a.end_column:
-            warnings.append(f"area {ni.name}: beginColumn {a.begin_column} > endColumn {a.end_column}")
-        if a.end_row >= doc.height and a.end_row >= 0:
-            warnings.append(f"area {ni.name}: endRow {a.end_row} >= height {doc.height}")
-    for m in doc.merges:
-        if m.r < 0 or m.c < 0:
-            errors.append(f"merge negative coords r={m.r} c={m.c}")
-        if m.columns_id and m.columns_id not in set_ids:
-            errors.append(f"merge ({m.r},{m.c}): unknown columnSet {m.columns_id}")
-    # duplicate area names
-    names = [n.name for n in doc.named_items]
-    for nm in set(names):
-        if names.count(nm) > 1:
-            errors.append(f"duplicate area name {nm}")
-    return {"valid": not errors, "errors": errors, "warnings": warnings,
-            "height": doc.height, "formats": nf, "fonts": nfont, "lines": nline,
-            "column_sets": len(doc.column_sets), "areas": len(doc.named_items)}
+    from .validation import validate
+    return validate(read_document(path))
 
 
 def main() -> None:

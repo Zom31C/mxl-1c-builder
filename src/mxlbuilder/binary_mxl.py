@@ -109,7 +109,7 @@ V_ALIGN = {0: "Top", 8: "Bottom", 24: "Center"}
 V_ALIGN_REV = {v: k for k, v in V_ALIGN.items()}
 PLACEMENT = {0: "Auto", 1: "Cut", 2: "Block", 3: "Wrap"}
 PLACEMENT_REV = {v: k for k, v in PLACEMENT.items()}
-FILL = {0: "Text", 1: "Template", 2: "Parameter"}
+FILL = {0: "Text", 1: "Parameter", 2: "Template"}
 FILL_REV = {v: k for k, v in FILL.items()}
 LINE_KIND = {0: "None", 1: "Solid", 2: "Dotted", 3: "Double",
              4: "LargeDashed", 5: "ThinDashed", 6: "ThickDashed"}
@@ -211,16 +211,19 @@ def parse_cell(fields: list) -> Cell:
     marker = _num(fields[0]) or 0
     cell = Cell(f=max(0, _num(fields[1]) or 0))
     j = 2
+    if marker & 1:
+        cell.binary_control = fields[j:j + 2]
+        j += 2
     if marker & 2 and j < len(fields):
         payload = fields[j]
         j += 1
-        if _is_list(payload):
+        if _is_list(payload) and payload:
             cell.typed = (str(payload[0]), payload[1] if len(payload) > 1 else None)
             cell.value = _typed_to_value(payload)
     if marker & 4 and j < len(fields):
         payload = fields[j]
         j += 1
-        if _is_list(payload) and payload and payload[0] == "#":
+        if _is_list(payload) and len(payload) >= 2 and payload[0] == "#":
             # {"#", GUID, [addr]}
             guid = payload[1].text if isinstance(payload[1], Atom) else str(payload[1])
             cell.ref_guid = guid
@@ -237,6 +240,9 @@ def parse_cell(fields: list) -> Cell:
         j += 1
         if isinstance(dp, str):
             cell.detail_parameter = dp
+    if marker & 64 and j < len(fields):
+        cell.picture_parameter = _str(fields[j])
+        j += 1
     if marker & 16 and j < len(fields):
         loc = fields[j]
         j += 1
@@ -248,6 +254,11 @@ def parse_cell(fields: list) -> Cell:
                 cell.tl = tl or None
             else:
                 cell.tl = tl
+    if marker & 32:
+        # A note follows localized text and precedes the rich-text flag.
+        cell.binary_note = fields[j:j + 3]
+        j += 3
+    if marker & 16:
         # v10+: trailing flag; 1 means a formatted-text (tfl) container follows
         if j < len(fields) and _num(fields[j]) == 1:
             j += 1
@@ -263,6 +274,9 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
     """Serialize a Cell back to the binary cell object."""
     marker = 0
     out: list = []
+    if cell.binary_control is not None:
+        marker |= 1
+        out.extend(cell.binary_control)
     if cell.value is not None or (cell.typed is not None and cell.default is None and cell.r is None):
         if cell.typed is not None:
             marker |= 2
@@ -301,6 +315,9 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
     if cell.detail_parameter is not None:
         marker |= 8
         out.append(cell.detail_parameter)
+    if cell.picture_parameter is not None:
+        marker |= 64
+        out.append(cell.picture_parameter)
     if cell.parameter is not None:
         marker |= 16
         loc: list = [1, 1, ["", cell.parameter]]
@@ -339,6 +356,13 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
             out.append([1, 0])
         if version >= 10:
             out.append(0)
+    if cell.binary_note is not None:
+        marker |= 32
+        if marker & 16 and version >= 10:
+            pos = len(out) - (2 if cell.tfl is not None and cell.parameter is None else 1)
+            out[pos:pos] = cell.binary_note
+        else:
+            out.extend(cell.binary_note)
     return [marker, cell.f] + out
 
 
@@ -855,6 +879,8 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
     root: list = top[0]
     doc = Document()
     doc.binary_version = sub
+    if len(root) > 13 and root[13] in (0, 1):
+        doc.template_mode = bool(root[13])
     doc.binary_root = root  # keep for lossless re-writing / inspection
 
     # languages: {current, default, n, ?, (id, code, desc)..., flag?}
@@ -917,6 +943,7 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
                 p = _num(root[i]) if i < len(root) else None
                 if p is not None and 0 <= p <= 1000000 and i + 2 * p < len(root):
                     row_group_map: dict = {}
+                    rows_by_index = {r.index: r for r in rows}
                     for t in range(p):
                         ridx = _num(root[i + 1 + 2 * t])
                         gidx = _num(root[i + 2 + 2 * t])
@@ -924,13 +951,14 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
                             continue
                         cid = groups[gidx][1]
                         row_group_map[ridx] = cid
-                        row = doc.row(ridx)
+                        row = rows_by_index.get(ridx)
                         if row is not None:
                             row.columns_id = cid
                     doc._row_group_map = row_group_map  # type: ignore[attr-defined]
                     i += 1 + 2 * p
 
     # shape-scan the rest of the tail
+    merge_index = None
     merges_done = named_done = formats_done = colors_done = False
     scan = i
     drawings_start = i  # drawings section sits between row_pairs and the merges table
@@ -938,14 +966,20 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
         v = root[scan]
         if not merges_done:
             mt = _merges_table(v)
+            # An empty main table can still precede whole-column/row merges.
+            if (v == [0] and scan + 5 < len(root)
+                    and all(isinstance(t, list) and t for t in root[scan + 1:scan + 4])
+                    and isinstance(root[scan + 4], str) and isinstance(root[scan + 5], list)):
+                mt = []
             if mt is not None:
+                merge_index = scan
                 for l, t, r, b, flag in mt:
                     if flag == 0 and l >= 0 and t >= 0 and r >= l and b >= t:
                         doc.merges.append(Merge(r=t, c=l, h=b - t, w=r - l))
                     elif flag == 2:
                         doc.vertical_unmerges.append(VerticalUnmerge(r=t, c=l, w=r - l, h=b - t))
                     elif flag == 1:
-                        doc.horizontal_unmerges.append(HorizontalUnmerge(r=t, c=l, h=b - t))
+                        doc.horizontal_unmerges.append(HorizontalUnmerge(r=t, c=l, h=b - t, w=r - l))
                 merges_done = True
                 # preserve raw drawings section (v10+: between row_pairs and merges)
                 doc._raw_drawings = root[drawings_start:scan]  # type: ignore[attr-defined]
@@ -967,11 +1001,7 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
                             guid = rec[5].text if len(rec) > 5 and isinstance(rec[5], Atom) else None
                             doc.merges.append(Merge(r=t, c=l, h=b - t, w=r - l,
                                                     columns_id=None if guid in (None, ZERO_GUID) else guid))
-                for pv in root:
-                    if isinstance(pv, list) and len(pv) == 1 and isinstance(pv[0], list) \
-                            and pv[0] and pv[0][0] == 0 and len(pv[0]) > 3:
-                        doc._raw_print = pv  # type: ignore[attr-defined]
-                        break
+                doc._merge_signature = _merge_signature(doc)
                 scan += 1
                 continue
         if not named_done:
@@ -987,8 +1017,15 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
                 continue
         if not formats_done:
             end = _format_table(root, scan)
+            if (end is None and merge_index is not None and scan == merge_index + 17
+                    and root[scan:scan + 2] == [0, 0]):
+                end = scan + 2
             if end is not None:
                 n = _num(root[scan]) or 0
+                # Opaque drawing/header data can reference unused palette slots.
+                doc._raw_formats = root[scan + 1:scan + 1 + n]
+                if merge_index is not None:
+                    doc._raw_before_formats = root[merge_index + 4:scan]
                 # colors are needed to resolve format color refs; find them first
                 ct = None
                 for s2 in range(end, len(root)):
@@ -999,6 +1036,7 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
                 if ct is not None:
                     cn = _num(root[s2]) or 0
                     doc._raw_color_records = root[s2 + 1:s2 + 1 + cn]  # type: ignore[attr-defined]
+                    doc._raw_after_colors = root[ct[1]:]
                 # numfmt table follows fonts: count + [1, hasText, {lang,text}...] records
                 numfmts_ml: list = []
                 nfcount = _num(root[end]) if end < len(root) else None
@@ -1071,6 +1109,7 @@ def _canonicalize(doc: Document) -> None:
     old_formats = doc.formats
     new_formats: list[Format] = []
     remap: dict[int, int] = {}
+    by_key: dict[tuple, int] = {}
 
     def take(old_idx: int) -> int:
         if old_idx <= 0 or old_idx > len(old_formats):
@@ -1078,14 +1117,12 @@ def _canonicalize(doc: Document) -> None:
         if old_idx in remap:
             return remap[old_idx]
         fmt = old_formats[old_idx - 1]
-        key = fmt.key()
-        for i, existing in enumerate(new_formats):
-            if existing.key() == key:
-                remap[old_idx] = i + 1
-                return i + 1
-        new_formats.append(fmt)
-        remap[old_idx] = len(new_formats)
-        return len(new_formats)
+        key = (fmt.key(), tuple(fmt.binary_raw or ()))
+        if key not in by_key:
+            new_formats.append(fmt)
+            by_key[key] = len(new_formats)
+        remap[old_idx] = by_key[key]
+        return remap[old_idx]
 
     for cs in doc.column_sets:
         for col in sorted(cs.columns):
@@ -1122,6 +1159,7 @@ def _canonicalize(doc: Document) -> None:
                 if li not in used:
                     used.append(li)
     if used and len(used) < len(doc.lines):
+        doc._line_indices = used
         lremap = {old: new for new, old in enumerate(used)}
         doc.lines = [doc.lines[old] for old in used if old < len(doc.lines)]
         for fmt in doc.formats:
@@ -1130,34 +1168,26 @@ def _canonicalize(doc: Document) -> None:
                 if v is not None and int(v) in lremap:
                     fmt.props[tag] = str(lremap[int(v)])
 
-    # --- rows: materialize empties, collapse ranges ---
+    # Represent gaps directly. Large sparse documents need no dense row array.
     by_index = {r.index: r for r in doc.rows}
-    rgmap = getattr(doc, "_row_group_map", {})
-    full: list[Row] = []
-    for i in range(doc.height):
-        r = by_index.get(i)
-        if r is None:
-            r = Row(index=i, empty=True, columns_id=rgmap.get(i))
-        elif i in rgmap and not r.columns_id:
-            r.columns_id = rgmap[i]
-        full.append(r)
-    collapsed: list[Row] = []
-    i = 0
-    while i < len(full):
-        r = full[i]
-        if r.empty and not r.cells and r.f == 0 and r.columns_id is None:
-            j = i
-            while (j + 1 < len(full) and full[j + 1].empty and not full[j + 1].cells
-                   and full[j + 1].f == 0 and full[j + 1].columns_id is None):
-                j += 1
-            if j > i:
-                r.index_to = j
-            collapsed.append(r)
-            i = j + 1
-        else:
-            collapsed.append(r)
-            i += 1
-    doc.rows = collapsed
+    for idx, cid in getattr(doc, "_row_group_map", {}).items():
+        if idx not in by_index:
+            by_index[idx] = Row(index=idx, empty=True, columns_id=cid)
+    doc.rows = []
+    start = 0
+    for idx in sorted(by_index):
+        if idx > start:
+            doc.rows.append(Row(index=start, index_to=idx - 1 if idx - start > 1 else None, empty=True))
+        doc.rows.append(by_index[idx])
+        start = idx + 1
+    if start < doc.height:
+        doc.rows.append(Row(index=start, index_to=doc.height - 1 if doc.height - start > 1 else None,
+                            empty=True))
+
+
+def _merge_signature(doc: Document) -> tuple:
+    return tuple(tuple((m.r, m.c, m.h, m.w, getattr(m, "columns_id", None)) for m in group)
+                 for group in (doc.merges, doc.vertical_unmerges, doc.horizontal_unmerges))
 
 
 def _named_from_body(name: str, body: list) -> Optional[NamedItem]:
@@ -1237,6 +1267,9 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
 
     # ---- palettes in binary order: row/cell formats first (by use), then column formats
     # Build a fresh palette following first-use order over rows then columns.
+    raw_mode = doc.binary_root is not None
+    original = getattr(doc, "_raw_formats", []) if raw_mode else []
+    raw_indices = {tuple(record): i for i, record in enumerate(original, 1)}
     formats: list[Format] = []
     fmap: dict[int, int] = {}  # doc 1-based index -> binary 1-based index
 
@@ -1246,20 +1279,25 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
         if idx in fmap:
             return fmap[idx]
         f = doc.formats[idx - 1]
-        formats.append(f)
-        fmap[idx] = len(formats)
-        return len(formats)
+        old = raw_indices.get(tuple(f.binary_raw or ()))
+        if old is not None:
+            fmap[idx] = old
+        else:
+            formats.append(f)
+            fmap[idx] = len(original) + len(formats)
+        return fmap[idx]
 
     # rows first (row format then cells), matching binary table order
     row_refs: list[tuple[int, int, list[tuple[int, Cell]]]] = []
     for r in doc.rows:
-        if r.empty and not r.cells:
+        if r.empty and not r.cells and not r.f:
             continue
         rf = take_fmt(r.f) if r.f else 0
         cells = [(c, cell) for c, cell in r.cells]
         for c, cell in cells:
             cell.f = take_fmt(cell.f) if cell.f else 0
-        row_refs.append((r.index, rf, cells))
+        end = r.index_to if r.index_to is not None else r.index
+        row_refs.extend((index, rf, cells) for index in range(r.index, end + 1))
     # column groups
     main = doc.column_sets[0] if doc.column_sets else ColumnSet()
     extra = doc.column_sets[1:]
@@ -1278,12 +1316,17 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
     row_pairs = []
     for r in doc.rows:
         if r.columns_id and r.columns_id in gid:
-            row_pairs.extend([r.index, gid[r.columns_id]])
+            end = r.index_to if r.index_to is not None else r.index
+            for index in range(r.index, end + 1):
+                row_pairs.extend([index, gid[r.columns_id]])
 
     # ---- colors palette: platform always starts with default system colors
     # (-1 FormBackColor, -3 FormTextColor), then colors used by formats.
-    colors: list[str] = ["style:FormBackColor", "style:FormTextColor"]
-    for f in formats:
+    color_records = list(getattr(doc, "_raw_color_records", [])) if raw_mode else []
+    colors = [parse_color(c) for c in color_records] or ["style:FormBackColor", "style:FormTextColor"]
+    for f in formats + [doc.format(doc.default_format_index)]:
+        if not f:
+            continue
         for tag in ("borderColor", "textColor", "backColor", "patternColor"):
             c = f.props.get(tag)
             if isinstance(c, str) and c not in colors:
@@ -1292,12 +1335,18 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
     lines = list(doc.lines)
 
     # ---- format records (rebuilt from props so palette indices stay consistent)
-    raw_mode = doc.binary_root is not None
-    numfmts: list = []
-    patterns: list = []
-    controls: list = []
-    fmt_records = []
+    # Keep indices referenced by raw records, then allocate new entries.
+    numfmts = getattr(doc, "_raw_numfmt_table", [0])[1:] if raw_mode else []
+    patterns = getattr(doc, "_raw_patterns_table", [0])[1:] if raw_mode else []
+    controls = [str(g) for g in getattr(doc, "_raw_controls_table", [0])[1:]] if raw_mode else []
+    fmt_records = list(original)
+    line_indices = getattr(doc, "_line_indices", None) if raw_mode else None
     for f in formats:
+        if line_indices and f.binary_raw is None:
+            f = Format(props=f.props.copy())
+            for key in ("leftBorder", "topBorder", "rightBorder", "bottomBorder", "border", "drawingBorder"):
+                if key in f.props:
+                    f.props[key] = str(line_indices[int(f.props[key])])
         fmt_records.append(format_to_value(f, colors, use_raw=raw_mode, numfmts=numfmts,
                                            patterns=patterns, controls=controls))
     # default column format (root[4]): use doc default format or width 72
@@ -1361,8 +1410,20 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
                 Atom(a.columns_id or ZERO_GUID),
             ], 0]])
     named_table = [len(named_recs) // 2] + named_recs
-    if raw_mode and getattr(doc, "_raw_named", None) is not None:
-        named_table = doc._raw_named
+    if raw_mode and hasattr(doc, "_raw_named"):
+        # Preserve platform flags on unchanged items and unknown object types.
+        current = {ni.name: ni for ni in doc.named_items}
+        originals = _named_table(doc._raw_named) or []
+        by_name = dict(originals)
+        for i in range(1, len(named_table), 2):
+            name = named_table[i]
+            body = by_name.get(name)
+            if body is not None and _named_from_body(name, body) == current[name]:
+                named_table[i + 1] = body
+        for name, body in originals:
+            if name not in current and _named_from_body(name, body) is None:
+                named_table.extend([name, body])
+                named_table[0] += 1
 
     # ---- rows block
     rows_block = [len(row_refs)]
@@ -1376,7 +1437,9 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
     lang = [ls.current or ls.default, ls.default, 1, len(ls.languages)]
     for li in ls.languages:
         lang.extend([li.id, li.code, li.description])
-    if version >= 10:
+    if raw_mode and len(doc.binary_root[3]) == len(lang) + 1:
+        lang.append(doc.binary_root[3][-1])
+    elif version >= 10:
         lang.append(1)
 
     # ---- print settings block
@@ -1390,44 +1453,41 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
     print_block = [print_inner]
 
     # ---- auxiliary tables (numeric formats, value types, controls)
-    if raw_mode:
-        numfmt_table = getattr(doc, "_raw_numfmt_table", None) or [len(numfmts)] + numfmts
-        valuetypes_table = getattr(doc, "_raw_patterns_table", None) or [len(patterns)] + patterns
-        controls_table = getattr(doc, "_raw_controls_table", None) or [len(controls)] + [Atom(g) for g in controls]
-    else:
-        numfmt_table = [len(numfmts)] + numfmts
-        valuetypes_table = [len(patterns)] + patterns
-        controls_table = [len(controls)] + [Atom(g) for g in controls]
-    if raw_mode and getattr(doc, "_raw_color_records", None) is not None:
-        color_records = doc._raw_color_records
-    else:
-        color_records = [color_to_value(c) for c in colors]
-        if not color_records:
-            color_records = [[3, 3, [-1]], [3, 3, [-3]]]
+    numfmt_table = [len(numfmts)] + numfmts
+    valuetypes_table = [len(patterns)] + patterns
+    controls_table = [len(controls)] + [Atom(g) for g in controls]
+    color_records.extend(color_to_value(c) for c in colors[len(color_records):])
 
     # ---- assemble root (v10 layout)
     root: list = [8, 1, version, lang, default_col_format, line_table, 0]
-    root += [[0, 0]] * 6
-    root += [1, 2]
+    root += doc.binary_root[7:15] if raw_mode else [[0, 0]] * 6 + [1, 2]
+    root[13] = int(doc.template_mode)
     root += rows_block
     root += [default_group, doc.height, len(extra_groups)]
     root += extra_groups
     root += [len(row_pairs) // 2] + row_pairs
     raw_drawings = getattr(doc, "_raw_drawings", None) if raw_mode else None
     root += raw_drawings if raw_drawings is not None else [0, 0, 0, 0, 0, 0]
-    root += [getattr(doc, "_raw_merges", merges_table) if raw_mode else merges_table,
-             getattr(doc, "_raw_vunmerge", vunmerge_table) if raw_mode else vunmerge_table,
-             getattr(doc, "_raw_hunmerge", hunmerge_table) if raw_mode else hunmerge_table,
-             named_table, ""]
-    root += [getattr(doc, "_raw_print", print_block), [0, -1, -1, -1, -1, Atom(ZERO_GUID)]]
-    root += [0, 0, 0, 0, 0, 0, 0, 1, 0, 1]
+    if raw_mode and getattr(doc, "_merge_signature", None) == _merge_signature(doc):
+        root += [doc._raw_merges, doc._raw_vunmerge, doc._raw_hunmerge]
+    else:
+        root += [merges_table, vunmerge_table, hunmerge_table]
+    root.append(named_table)
+    if raw_mode and hasattr(doc, "_raw_before_formats"):
+        root += doc._raw_before_formats
+    else:
+        root += ["", print_block, [0, -1, -1, -1, -1, Atom(ZERO_GUID)]]
+        root += [0, 0, 0, 0, 0, 0, 0, 1, 0, 1]
     root += [len(fmt_records)] + fmt_records
     root += [len(font_records)] + font_records
     root += numfmt_table + valuetypes_table + controls_table
     root += [len(color_records)] + color_records
-    root += [0, 0, 0, "", 0]
-    root += [[3, 0, 0, 100, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, 0, 0, 0, 0, 0, 0]]
-    root += [[0], 0, 0, 0, 1, 0] if version >= 10 else [[0], 0]
+    if raw_mode and hasattr(doc, "_raw_after_colors"):
+        root += doc._raw_after_colors
+    else:
+        root += [0, 0, 0, "", 0]
+        root += [[3, 0, 0, 100, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, 0, 0, 0, 0, 0, 0]]
+        root += [[0], 0, 0, 0, 1, 0] if version >= 10 else [[0], 0]
 
     body = dump(root)
     header = SIGNATURE + struct.pack("<HHH", 8, 1, version) + BOM

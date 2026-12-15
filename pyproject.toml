@@ -34,6 +34,7 @@ Issues = "https://github.com/Zom31C/mxl-1c-builder/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
+platform = ["pywin32; sys_platform == 'win32'"]
 
 [project.scripts]
 mxlbuilder = "mxlbuilder.cli:main"
@@ -42,5 +43,6 @@ mxlbuilder-server = "mxlbuilder.server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-mxlbuilder = ["py.typed"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -69,26 +69,42 @@ def _resolve_fmt(model: Document, fi: int) -> dict:
 def verify_roundtrip(model: Document, mxl_path: Optional[str] = None) -> dict:
     """Write model -> binary -> read back; compare text, resolved formats, merges,
     widths cell-by-cell. Independent of the lossy XLSX export — proves codec fidelity."""
-    import tempfile
     from .binary_mxl import write_binary, read_binary
-    mxl_path = mxl_path or tempfile.mktemp(suffix=".mxl")
-    Path(mxl_path).write_bytes(write_binary(model))
-    back = read_binary(mxl_path)
+    data = write_binary(model)
+    if mxl_path is not None:
+        Path(mxl_path).write_bytes(data)
+    back = read_binary(data)
     issues = []
+    if model.height != back.height:
+        issues.append(f"height: {model.height} vs {back.height}")
+    expected_areas = {n.name: n.area for n in model.named_items if n.area}
+    actual_areas = {n.name: n.area for n in back.named_items if n.area}
+    for name in sorted(expected_areas.keys() | actual_areas.keys()):
+        if expected_areas.get(name) != actual_areas.get(name):
+            issues.append(f"area {name!r}: {expected_areas.get(name)} vs {actual_areas.get(name)}")
+    if back.template_mode != model.template_mode:
+        issues.append("template mode differs")
     # text + resolved format per cell
     brows = {r.index: r for r in back.rows}
     checked = 0
     for r in model.rows:
         br = brows.get(r.index)
+        if r.columns_id and (br is None or r.columns_id != br.columns_id):
+            issues.append(f"columnSet differs at row {r.index}")
+        if r.f and (br is None or _resolve_fmt(model, r.f) != _resolve_fmt(back, br.f)):
+            issues.append(f"row format differs at row {r.index}")
         for col, cell in r.cells:
             bc = br.cell(col) if br else None
             if bc is None:
-                if cell.text() or cell.parameter:
+                if not cell.is_empty():
                     issues.append(f"cell ({r.index},{col}) missing in binary")
                 continue
             checked += 1
             if cell.parameter != bc.parameter:
                 issues.append(f"param ({r.index},{col}): {cell.parameter!r} vs {bc.parameter!r}")
+            for key in ("detail_parameter", "picture_parameter", "tfl", "binary_note", "binary_control"):
+                if getattr(cell, key) != getattr(bc, key):
+                    issues.append(f"{key} differs at ({r.index},{col})")
             if _strip_markup(cell.text()) != _strip_markup(bc.text()):
                 issues.append(f"text ({r.index},{col}): {cell.text()!r} vs {bc.text()!r}")
             if _resolve_fmt(model, cell.f) != _resolve_fmt(back, bc.f):
@@ -99,10 +115,14 @@ def verify_roundtrip(model: Document, mxl_path: Optional[str] = None) -> dict:
     if em != bm:
         issues.append(f"merges differ: {len(em)} vs {len(bm)}")
     # column widths
-    if model.column_sets and back.column_sets:
-        for col, fi in model.column_sets[0].columns.items():
+    if len(model.column_sets) != len(back.column_sets):
+        issues.append("column set counts differ")
+    for cs, other in zip(model.column_sets, back.column_sets):
+        if (cs.id, cs.size) != (other.id, other.size):
+            issues.append(f"column set {cs.id}: id or size differs")
+        for col, fi in cs.columns.items():
             mf = model.format(fi)
-            bfi = back.column_sets[0].columns.get(col)
+            bfi = other.columns.get(col)
             bf = back.format(bfi) if bfi else None
             mw = mf.props.get("width") if mf else None
             bw = bf.props.get("width") if bf else None

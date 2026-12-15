@@ -12,11 +12,10 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from . import _text_cell
 from ..builder import Builder
 from ..model import Document
-
-_PARAM_RE = re.compile(r"^\{([A-Za-zА-Яа-яЁё_][\w.]*)\}$")
-_TEMPLATE_RE = re.compile(r"\[([A-Za-zА-Яа-яЁё_][\w.]*)\]")
+from ..parameters import _PARAM_RE, _TEMPLATE_RE
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -101,17 +100,35 @@ def _has_format(runs: list[dict]) -> bool:
     return any(r.get(k) for r in runs for k in ("face", "size", "bold", "italic", "underline", "color", "bgcolor"))
 
 
-_INLINE_PARAM_RE = re.compile(r"\{([A-Za-zА-Яа-яЁё_][\w.]*)\}")
+def replace_runs(texts: list[str], pattern, replacement) -> list[str]:
+    """Replace matches across Word runs, keeping unaffected formatting intact."""
+    from bisect import bisect_right
+    starts = []
+    pos = 0
+    for part in texts:
+        starts.append(pos)
+        pos += len(part)
+    out = list(texts)
+    for m in reversed(list(pattern.finditer("".join(texts)))):
+        first = bisect_right(starts, m.start()) - 1
+        last = bisect_right(starts, m.end() - 1) - 1
+        before = out[first][:m.start() - starts[first]]
+        after = out[last][m.end() - starts[last]:]
+        out[first] = before + replacement(m)
+        if last == first:
+            out[first] += after
+        else:
+            out[first + 1:last] = [""] * (last - first - 1)
+            out[last] = after
+    return out
 
 
 def _normalize_inline_params(runs: list[dict]) -> list[dict]:
-    """Convert inline {Name} (not whole-cell) to [Name] template placeholders."""
-    out = []
-    for r in runs:
-        nr = dict(r)
-        nr["text"] = _INLINE_PARAM_RE.sub(lambda m: "[" + m.group(1) + "]", r.get("text", ""))
-        out.append(nr)
-    return out
+    texts = [r["text"] for r in runs]
+    texts = replace_runs(texts, _PARAM_RE, lambda m: f"[{m[1]}]")
+    # Collapse square placeholders too, before inserting rich-text tags.
+    texts = replace_runs(texts, _TEMPLATE_RE, lambda m: m[0])
+    return [dict(r, text=t) for r, t in zip(runs, texts) if t]
 
 
 def _para_align(para) -> Optional[str]:
@@ -206,7 +223,7 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
         key = (align, tuple(sorted((borders or {}).items())), shading)
         if key in style_cache:
             return style_cache[key]
-        props = {}
+        props = {"font": "default"}
         if align:
             props["hAlign"] = align
         if borders:
@@ -218,29 +235,30 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
         style_cache[key] = idx
         return idx
 
-    def make_cell(runs, align=None, borders=None, shading=None, merge=0):
+    def make_cell(runs, align=None, borders=None, shading=None, col=None):
         text = "".join(r.get("text", "") for r in runs)
         param = None
         if parameters:
-            m = _PARAM_RE.match(text.strip())
+            m = _PARAM_RE.fullmatch(text.strip())
             if m:
                 param = m.group(1)
         style = cell_style(align, borders, shading)
         if param is not None:
-            return b.cell(parameter=param, style=style, merge=merge)
+            return b.cell(parameter=param, style=style, col=col)
         if parameters:
             runs = _normalize_inline_params(runs)
             text = "".join(r.get("text", "") for r in runs)
         if _has_format(runs):
             tfl = runs_to_tfl(runs)
-            ft = "Template" if (parameters and _TEMPLATE_RE.search(tfl)) else None
-            return b.cell(tfl=tfl, style=style, merge=merge, fill_type=ft)
-        ft = "Template" if (parameters and _TEMPLATE_RE.search(text)) else None
-        return b.cell(text=text, style=style, merge=merge, fill_type=ft)
+            ft = "Text" if not parameters and _TEMPLATE_RE.search(tfl) else None
+            return b.cell(tfl=tfl, style=style, col=col, fill_type=ft)
+        ft = "Text" if not parameters and _TEMPLATE_RE.search(text) else None
+        return b.cell(text=text, style=style, col=col, fill_type=ft)
 
     row_idx = 0
     maxcols = 1
-    section_rows: list[tuple[str, int]] = []  # (heading, start_row)
+    column_widths = []
+    section_names = set()
     cur_heading = None
     cur_start = 0
 
@@ -249,8 +267,13 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
         if auto_areas and cur_heading is not None and end_row >= cur_start:
             name = (area_prefix + cur_heading).strip()
             name = re.sub(r"\s+", "_", name)[:60]
+            base = name
+            suffix = 2
+            while name.casefold() in section_names:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            section_names.add(name.casefold())
             b.area(name, rows=(cur_start, end_row))
-            section_rows.append((name, cur_start))
 
     body = d.element.body
     for child in body:
@@ -271,7 +294,7 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
             if is_heading:
                 b.font("h", face=default_font, size=default_size + 2, bold=True)
                 st = b.style("heading", font="h", hAlign=align or "Left")
-                cell = b.cell(text=text, style=st)
+                cell = _text_cell(b, text, parameters, style=st)
             else:
                 cell = make_cell(runs, align=align)
             b.row([cell], index=row_idx)
@@ -281,17 +304,21 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
             widths = _table_col_widths(table)
             ncols = len(widths)
             maxcols = max(maxcols, ncols)
-            # ensure main column set wide enough
-            b.doc.column_sets[0].size = max(b.doc.column_sets[0].size, ncols)
-            for ri, row in enumerate(table.rows):
+            if ncols > len(column_widths):
+                column_widths = widths
+            # python-docx repeats the anchor object for every covered grid slot.
+            anchors = {}
+            for row in table.rows:
                 cells = []
-                seen = set()
-                for cell in row.cells:
-                    if cell._tc in seen:
+                for col, cell in enumerate(row.cells, getattr(row, "grid_cols_before", 0)):
+                    if cell._tc in anchors:
+                        anchors[cell._tc][2] = row_idx
                         continue
-                    seen.add(cell._tc)
+                    anchors[cell._tc] = [row_idx, col, row_idx, _cell_span(cell)]
                     runs = []
-                    for p in cell.paragraphs:
+                    for pi, p in enumerate(cell.paragraphs):
+                        if pi:
+                            runs.append({"text": "\n"})
                         runs.extend(_para_runs(p))
                     if not runs:
                         runs = [{"text": ""}]
@@ -301,13 +328,12 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
                         borders = {"leftBorder": "Solid", "topBorder": "Solid",
                                    "rightBorder": "Solid", "bottomBorder": "Solid"}
                     shading = _cell_shading(cell)
-                    if ri == 0 and not shading:
-                        shading = None
-                    span = _cell_span(cell)
-                    cells.append(make_cell(runs, align=align, borders=borders,
-                                           shading=shading, merge=span))
+                    cells.append(make_cell(runs, align=align, borders=borders, shading=shading, col=col))
                 b.row(cells, index=row_idx)
                 row_idx += 1
+            for top, col, bottom, span in anchors.values():
+                if top != bottom or span:
+                    b.merge(top, col, h=bottom - top, w=span)
 
     close_section(row_idx - 1)
     b.doc.column_sets[0].size = maxcols
@@ -315,7 +341,7 @@ def from_docx_rich(path: Union[str, Path], parameters: bool = True,
     cs = b.doc.column_sets[0]
     for c in range(maxcols):
         if c not in cs.columns:
-            b.column_width(c, 120)
+            b.column_width(c, column_widths[c] if c < len(column_widths) else 120)
     return b.build()
 
 

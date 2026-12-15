@@ -132,13 +132,17 @@ def read_xml(source: Union[str, Path, bytes]) -> Document:
         data = Path(source).read_bytes()
     else:
         data = source
-    root = etree.fromstring(_protect_cr(data))
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    root = etree.fromstring(_protect_cr(data), parser)
+    if root.getroottree().docinfo.doctype:
+        raise ValueError("DTD declarations are not supported in spreadsheet XML")
     if root.tag != _d("document"):
         raise ValueError(
             f"not a spreadsheet document: root <{_local(root)}> "
             "(DataCompositionSchema / AppearanceTemplate / Help are other template types)"
         )
     doc = Document()
+    doc.template_mode = False
     doc.column_sets = []
     doc.rows = []
     doc.height_present = False

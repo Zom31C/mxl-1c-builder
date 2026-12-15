@@ -65,6 +65,13 @@ def tokenize(text: str) -> Iterator[tuple[str, object]]:
                     parts.append(text[i])
                     i += 1
             yield ("str", "".join(parts))
+        elif text.startswith("#base64:", i):
+            # Wrapped lines are one atom. Splitting on whitespace inserts
+            # commas into the image payload on the next serialization.
+            start = i
+            while i < n and text[i] not in ",{}":
+                i += 1
+            yield ("atom", text[start:i])
         else:
             start = i
             while i < n and text[i] not in " \t\r\n,{}":

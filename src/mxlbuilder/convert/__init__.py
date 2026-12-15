@@ -15,17 +15,40 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ..model import Document
-
-_PARAM_RE = re.compile(r"^\{([A-Za-zА-Яа-яЁё_][\w.]*)\}$")
-_TEMPLATE_RE = re.compile(r"\[([A-Za-zА-Яа-яЁё_][\w.]*)\]")
+from ..parameters import _PARAM_RE, _TEMPLATE_RE
 
 
 def detect_parameters(text: str) -> tuple[Optional[str], Optional[str]]:
-    """Return (parameter_name, template_text) hints from cell text."""
-    m = _PARAM_RE.match(text.strip())
+    """Recognize whole parameters and convert inline braces to template syntax."""
+    m = _PARAM_RE.fullmatch(text.strip())
     if m:
-        return m.group(1), None
-    return None, None
+        return m[1], None
+    normalized = _PARAM_RE.sub(lambda m: f"[{m[1]}]", text)
+    return None, normalized if _TEMPLATE_RE.search(normalized) else None
+
+
+def _text_cell(builder, text, parameters, **kwargs):
+    if parameters:
+        name, template = detect_parameters(text)
+        if name:
+            return builder.cell(parameter=name, **kwargs)
+        text = template or text
+    literal = not parameters and _TEMPLATE_RE.search(text)
+    return builder.cell(text=text or None, fill_type="Text" if literal else None, **kwargs)
+
+
+def _source_text(source):
+    if isinstance(source, Path):
+        return source.read_text(encoding="utf-8-sig")
+    if "\n" not in source and "<" not in source:
+        path = Path(source)
+        try:
+            is_file = path.is_file()
+        except (OSError, ValueError):
+            is_file = False  # long inline text or characters illegal in a path
+        if is_file:
+            return path.read_text(encoding="utf-8-sig")
+    return source
 
 
 def convert(source: Union[str, Path], target: Union[str, Path],
@@ -77,10 +100,12 @@ def from_xlsx(path: Union[str, Path], sheet: Optional[str] = None,
 
     wb = openpyxl.load_workbook(str(path), data_only=True)
     ws = wb[sheet] if sheet else wb.active
-    b = Builder(columns=ws.max_column or 0)
+    nrows = max_row or ws.max_row
+    ncols = max_col or ws.max_column
+    b = Builder(columns=ncols)
 
     # column widths (Excel width ~ chars; MXL width = 1/8 char ≈ chars*8)
-    for col_idx in range(1, (max_col or ws.max_column) + 1):
+    for col_idx in range(1, ncols + 1):
         letter = get_column_letter(col_idx)
         dim = ws.column_dimensions.get(letter)
         w = dim.width if dim and dim.width else 9
@@ -89,10 +114,10 @@ def from_xlsx(path: Union[str, Path], sheet: Optional[str] = None,
     font_cache: dict = {}
     style_cache: dict = {}
 
-    def get_font(xf) -> Optional[str]:
+    def get_font(xf):
         f = xf.font
         if f is None:
-            return None
+            return None, None
         key = (f.name, f.sz, f.b, f.i, f.u, f.strike,
                f.color.rgb if f.color and f.color.type == "rgb" else None)
         if key not in font_cache:
@@ -104,14 +129,16 @@ def from_xlsx(path: Union[str, Path], sheet: Optional[str] = None,
                    bold=bool(f.b), italic=bool(f.i),
                    underline=bool(f.u and f.u != "none"), strikeout=bool(f.strike))
             font_cache[key] = (name, color)
-        return font_cache[key][0]
+        return font_cache[key]
 
     def get_style(xf) -> int:
-        key = id(xf)
+        key = xf.style_id
         if key in style_cache:
             return style_cache[key]
         props: dict = {}
-        fname = get_font(xf)
+        fname, color = get_font(xf)
+        if color:
+            props["textColor"] = color
         if fname:
             props["font"] = fname
         al = xf.alignment
@@ -138,18 +165,22 @@ def from_xlsx(path: Union[str, Path], sheet: Optional[str] = None,
                 if s and s.style:
                     props[side + "Border"] = smap.get(s.style, "Solid")
         if xf.number_format and xf.number_format != "General":
-            props["format"] = {"ru": _excel_number_format(xf.number_format)}
+            fmt = _excel_number_format(xf.number_format)
+            if fmt:
+                props["format"] = {"ru": fmt}
         sname = f"style{len(style_cache)}"
         idx = b.style(sname, **props)
         style_cache[key] = idx
         return idx
 
-    merges = {}
-    for mr in ws.merged_cells.ranges:
-        merges[(mr.min_row - 1, mr.min_col - 1)] = (mr.max_row - mr.min_row, mr.max_col - mr.min_col)
+    # Grid coordinates already include covered cells. Attach the rectangle
+    # separately so the builder does not advance by the span a second time.
+    for mr in sorted(ws.merged_cells.ranges, key=lambda a: (a.min_row, a.min_col)):
+        h = min(mr.max_row, nrows) - mr.min_row
+        w = min(mr.max_col, ncols) - mr.min_col
+        if min(h, w) >= 0 and (h or w):
+            b.merge(mr.min_row - 1, mr.min_col - 1, h=h, w=w)
 
-    nrows = max_row or ws.max_row
-    ncols = max_col or ws.max_column
     for r in range(1, nrows + 1):
         cells = []
         rd = ws.row_dimensions.get(r)
@@ -159,21 +190,11 @@ def from_xlsx(path: Union[str, Path], sheet: Optional[str] = None,
             val = xc.value
             text = "" if val is None else str(val)
             style = get_style(xc) if xc.has_style else None
-            merge = merges.get((r - 1, c - 1), (0, 0))[1]
-            param = None
-            if parameters and text:
-                m = _PARAM_RE.match(text.strip())
-                if m:
-                    param = m.group(1)
-                    text = ""
-            cell = b.cell(text=text if not param else None, parameter=param,
-                          style=style, merge=merge)
-            cells.append(cell)
-        # trim trailing empty cells
-        while cells and cells[-1].is_empty() and not getattr(cells[-1], "_merge", 0):
-            cells.pop()
+            if text or style is not None:
+                cells.append(_text_cell(b, text, parameters, style=style, col=c - 1))
         b.row(cells, height=height, index=r - 1)
 
+    wb.close()
     if area_name:
         b.area(area_name, rows=(0, max(0, nrows - 1)))
     return b.build()
@@ -200,7 +221,7 @@ def _excel_number_format(fmt: str) -> str:
 def from_markdown(source: Union[str, Path], parameters: bool = True,
                   title_area: str = "Заголовок", table_area: str = "Таблица") -> Document:
     from ..builder import Builder
-    text = Path(source).read_text(encoding="utf-8") if isinstance(source, Path) or Path(str(source)).exists() else str(source)
+    text = _source_text(source)
     lines = text.splitlines()
     b = Builder(columns=0)
     b.font("title", face="Arial", size=14, bold=True)
@@ -225,7 +246,7 @@ def from_markdown(source: Union[str, Path], parameters: bool = True,
         if mh:
             level = len(mh.group(1))
             txt = _md_inline(mh.group(2))
-            b.row([b.cell(txt, style="title" if level <= 2 else None, merge=0)],
+            b.row([_text_cell(b, txt, parameters, style="title" if level <= 2 else None)],
                   height=40 if level <= 2 else 28, index=row_idx)
             title_rows.append(row_idx)
             row_idx += 1
@@ -235,23 +256,15 @@ def from_markdown(source: Union[str, Path], parameters: bool = True,
         if "|" in stripped and i + 1 < len(lines) and re.match(r"^\s*\|?[\s:|-]+\|?\s*$", lines[i + 1]) and "-" in lines[i + 1]:
             header = _split_md_row(stripped)
             maxcols = max(maxcols, len(header))
-            hcells = [b.cell(_md_inline(h), style="header") for h in header]
+            hcells = [_text_cell(b, _md_inline(h), parameters, style="header") for h in header]
             b.row(hcells, height=30, index=row_idx)
             table_rows.append(row_idx)
             row_idx += 1
             i += 2
             while i < len(lines) and "|" in lines[i]:
                 vals = _split_md_row(lines[i].strip())
-                cells = []
-                for v in vals:
-                    v = _md_inline(v)
-                    param = None
-                    if parameters:
-                        m = _PARAM_RE.match(v.strip())
-                        if m:
-                            param = m.group(1)
-                            v = ""
-                    cells.append(b.cell(text=v if not param else None, parameter=param, style="cell"))
+                maxcols = max(maxcols, len(vals))
+                cells = [_text_cell(b, _md_inline(v), parameters, style="cell") for v in vals]
                 b.row(cells, index=row_idx)
                 table_rows.append(row_idx)
                 row_idx += 1
@@ -259,7 +272,7 @@ def from_markdown(source: Union[str, Path], parameters: bool = True,
             continue
         # paragraph
         txt = _md_inline(stripped)
-        b.row([b.cell(txt)], index=row_idx)
+        b.row([_text_cell(b, txt, parameters)], index=row_idx)
         row_idx += 1
         i += 1
 
@@ -314,7 +327,7 @@ def from_docx(path: Union[str, Path], parameters: bool = True) -> Document:
             if not txt:
                 continue
             style = "title" if (p.style and p.style.name and p.style.name.startswith("Heading")) else None
-            b.row([b.cell(txt, style=style)], height=30 if style else None, index=row_idx)
+            b.row([_text_cell(b, txt, parameters, style=style)], height=30 if style else None, index=row_idx)
             row_idx += 1
         elif tag == "tbl":
             from docx.table import Table
@@ -323,14 +336,7 @@ def from_docx(path: Union[str, Path], parameters: bool = True) -> Document:
                 cells = []
                 for cell in row.cells:
                     txt = cell.text.strip()
-                    param = None
-                    if parameters:
-                        m = _PARAM_RE.match(txt)
-                        if m:
-                            param = m.group(1)
-                            txt = ""
-                    cells.append(b.cell(text=txt if not param else None, parameter=param,
-                                        style="header" if ri == 0 else "cell"))
+                    cells.append(_text_cell(b, txt, parameters, style="header" if ri == 0 else "cell"))
                 maxcols = max(maxcols, len(cells))
                 b.row(cells, index=row_idx)
                 row_idx += 1
@@ -347,7 +353,7 @@ def from_docx(path: Union[str, Path], parameters: bool = True) -> Document:
 def from_html(source: Union[str, Path], parameters: bool = True) -> Document:
     from lxml import html as lhtml
     from ..builder import Builder
-    raw = Path(source).read_text(encoding="utf-8") if isinstance(source, Path) or Path(str(source)).exists() else str(source)
+    raw = _source_text(source)
     root = lhtml.fromstring(raw)
     b = Builder(columns=0)
     b.font("bold", face="Arial", size=10, bold=True)
@@ -356,35 +362,37 @@ def from_html(source: Union[str, Path], parameters: bool = True) -> Document:
     b.style("title", font="bold", hAlign="Center")
     row_idx = 0
     maxcols = 0
-    tables = root.xpath("//table")
+    tables = root.xpath("//table[not(ancestor::table)]")
     if not tables:
         # no tables: paragraphs as rows
         for p in root.xpath("//p|//h1|//h2|//h3|//div"):
             txt = p.text_content().strip()
             if txt:
-                b.row([b.cell(txt, style="title" if p.tag in ("h1", "h2", "h3") else None)], index=row_idx)
+                b.row([_text_cell(b, txt, parameters, style="title" if p.tag in ("h1", "h2", "h3") else None)], index=row_idx)
                 row_idx += 1
     for table in tables:
-        for tr in table.xpath(".//tr"):
+        occupied = {}
+        rows = table.xpath("./tr|./thead/tr|./tbody/tr|./tfoot/tr")
+        for i, tr in enumerate(rows):
             cells = []
-            is_header = False
+            col = 0
             for td in tr.xpath("./td|./th"):
-                if td.tag == "th":
-                    is_header = True
-                txt = td.text_content().strip()
-                colspan = int(td.get("colspan", 1)) - 1
-                param = None
-                if parameters:
-                    m = _PARAM_RE.match(txt)
-                    if m:
-                        param = m.group(1)
-                        txt = ""
-                cells.append(b.cell(text=txt if not param else None, parameter=param,
-                                    style="header" if is_header else "cell", merge=colspan))
-            if cells:
-                maxcols = max(maxcols, len(cells))
-                b.row(cells, index=row_idx)
-                row_idx += 1
+                while occupied.get(col, -1) >= i:
+                    col += 1
+                width = max(1, int(td.get("colspan", 1)))
+                height = int(td.get("rowspan", 1)) or len(rows) - i
+                height = min(max(1, height), len(rows) - i)
+                cells.append(_text_cell(b, td.text_content().strip(), parameters, col=col,
+                                        style="header" if td.tag == "th" else "cell"))
+                if width > 1 or height > 1:
+                    b.merge(row_idx, col, h=height - 1, w=width - 1)
+                    if height > 1:
+                        for c in range(col, col + width):
+                            occupied[c] = i + height - 1
+                col += width
+            maxcols = max(maxcols, col)
+            b.row(cells, index=row_idx)
+            row_idx += 1
     b.doc.column_sets[0].size = maxcols or 1
     for c in range(maxcols):
         b.column_width(c, 120)

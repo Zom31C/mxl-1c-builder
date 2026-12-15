@@ -5,15 +5,24 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from lxml.etree import XMLSyntaxError
 
-from . import read_document, write_document
+from . import read_document, write_document, check_data, fill_document
 from .builder import Builder
 from .convert import convert
 from . import parameters as P
 
 
+def _json(source):
+    """Accept an inline object/array or UTF-8 JSON file, including Windows BOM."""
+    if source.lstrip().startswith(("{", "[")):
+        return json.loads(source)
+    return json.loads(Path(source).read_text(encoding="utf-8-sig"))
+
+
 def main(argv=None) -> int:
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(prog="mxlbuilder", description="Build 1C MXL layouts")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -37,6 +46,20 @@ def main(argv=None) -> int:
     p = sub.add_parser("preview", help="text preview with parameters substituted")
     p.add_argument("path")
     p.add_argument("--values", default=None, help="JSON map of parameter values")
+    p.add_argument("--html", help="write the visual preview to an HTML file")
+    p.add_argument("--max-rows", type=int, help="limit the text preview")
+
+    for command in ("check-data", "fill"):
+        f = sub.add_parser(command, help="check or fill a layout using JSON values and repeat records")
+        f.add_argument("path")
+        if command == "fill":
+            f.add_argument("output")
+        f.add_argument("--data", required=True, help="JSON file or object with values and repeat")
+
+    e = sub.add_parser("edit", help="apply a JSON array of layout edits")
+    e.add_argument("path")
+    e.add_argument("output")
+    e.add_argument("--ops", required=True, help="JSON file or array of operations")
 
     a = sub.add_parser("add-parameters", help="add parameters/areas to a layout")
     a.add_argument("path")
@@ -47,34 +70,66 @@ def main(argv=None) -> int:
     sub.add_parser("serve", help="run the MCP stdio server")
 
     args = ap.parse_args(argv)
+    try:
+        return _run(args)
+    except (ValueError, KeyError, OSError, XMLSyntaxError) as exc:
+        print(f"mxlbuilder: {exc}", file=sys.stderr)
+        return 2
 
+
+def _run(args) -> int:
     if args.cmd == "convert":
         doc = convert(args.source, args.output, sheet=args.sheet,
                       parameters=not args.no_parameters, area_name=args.area)
         print(json.dumps({"output": args.output, "rows": doc.height,
-                          "parameters": doc.parameters(),
+                          "parameters": doc.parameters(include_templates=True),
                           "areas": [n.name for n in doc.named_items]}, ensure_ascii=False, indent=2))
     elif args.cmd == "inspect":
         from .server import mxl_inspect
         print(json.dumps(mxl_inspect(args.path), ensure_ascii=False, indent=2))
     elif args.cmd == "build":
-        spec = json.loads(Path(args.spec).read_text(encoding="utf-8")) if Path(args.spec).exists() else json.loads(args.spec)
+        spec = _json(args.spec)
         doc = Builder.from_dict(spec).build()
         write_document(doc, args.output)
         print(json.dumps({"output": args.output, "rows": doc.height,
-                          "parameters": doc.parameters()}, ensure_ascii=False, indent=2))
+                          "parameters": doc.parameters(include_templates=True)}, ensure_ascii=False, indent=2))
     elif args.cmd == "validate":
-        from .server import mxl_validate
-        print(json.dumps(mxl_validate(args.path), ensure_ascii=False, indent=2))
+        from .validation import validate
+        report = validate(read_document(args.path))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["valid"] else 1
+    elif args.cmd == "edit":
+        from .edit import edit_mxl
+        ops = _json(args.ops)
+        if not isinstance(ops, list):
+            raise ValueError("--ops must be a JSON array")
+        print(json.dumps(edit_mxl(args.path, ops, args.output), ensure_ascii=False, indent=2))
+    elif args.cmd in ("check-data", "fill"):
+        from .fill import check_output
+        data = _json(args.data)
+        if not isinstance(data, dict) or data.keys() - {"values", "repeat"}:
+            raise ValueError("--data expects a JSON object with values and/or repeat")
+        doc = read_document(args.path)
+        report = check_data(doc, **data)
+        if args.cmd == "fill" and report["valid"]:
+            check_output(args.path, args.output)
+            write_document(fill_document(doc, **data), args.output)
+            report["output"] = args.output
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["valid"] else 1
     elif args.cmd == "preview":
         doc = read_document(args.path)
-        values = json.loads(args.values) if args.values else {}
-        grid = P.preview(doc, values)
+        values = _json(args.values) if args.values else {}
+        if args.html:
+            from .preview import save_preview
+            save_preview(doc, args.html, values, title=Path(args.path).stem)
+            return 0
+        grid = P.preview(doc, values, args.max_rows)
         for row in grid:
             print(" | ".join(row))
     elif args.cmd == "add-parameters":
         doc = read_document(args.path)
-        spec = json.loads(args.spec) if args.spec else {}
+        spec = _json(args.spec) if args.spec else {}
         for p in spec.get("parameters", []):
             P.set_parameter(doc, int(p["row"]), int(p["col"]), p["name"], p.get("detail"))
         for name, ar in spec.get("areas", {}).items():
@@ -82,10 +137,12 @@ def main(argv=None) -> int:
                 P.add_area(doc, name, rows=tuple(ar["rows"]))
             elif "rect" in ar:
                 P.add_area(doc, name, rect=tuple(ar["rect"]))
+            elif "columns" in ar:
+                P.add_area(doc, name, columns=tuple(ar["columns"]))
         if args.auto:
             P.auto_parameterize(doc)
         write_document(doc, args.output or args.path)
-        print(json.dumps({"parameters": doc.parameters(),
+        print(json.dumps({"parameters": doc.parameters(include_templates=True),
                           "areas": [n.name for n in doc.named_items]}, ensure_ascii=False, indent=2))
     elif args.cmd == "serve":
         from .server import main as serve

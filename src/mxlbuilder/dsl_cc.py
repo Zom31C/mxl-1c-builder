@@ -276,7 +276,7 @@ def from_cc_dsl(spec: dict) -> Document:
 
     # areas -> rows
     row_idx = 0
-    rowspan_carry: dict[int, int] = {}  # col -> remaining rows to skip (from rowspan)
+    occupied_until: dict[int, int] = {}
 
     def make_cell(cspec: dict, col0: int, row_style: Optional[int], area_set: Optional[str]) -> tuple[Cell, int, int]:
         style = cspec.get("style")
@@ -286,13 +286,11 @@ def from_cc_dsl(spec: dict) -> Document:
         rowspan = int(cspec.get("rowspan", 1))
         if "param" in cspec:
             cell.parameter = cspec["param"]
-            if not cell.f:
-                cell.f = _fill_fmt(doc, "Parameter")
+            cell.f = doc.derive_format(cell.f, fillType="Parameter")
         elif "template" in cspec:
             t = cspec["template"]
             cell.tl = t if isinstance(t, dict) else {langs[0]: t}
-            if not cell.f:
-                cell.f = _fill_fmt(doc, "Template")
+            cell.f = doc.derive_format(cell.f, fillType="Template")
         elif "text" in cspec:
             t = cspec["text"]
             cell.tl = t if isinstance(t, dict) else {l: t for l in langs}
@@ -346,7 +344,6 @@ def from_cc_dsl(spec: dict) -> Document:
                 row.f = row_style
             cells = rspec.get("cells", [])
             col0 = 0
-            pending_span = 0
             for el in cells:
                 if el is None:
                     col0 += 1
@@ -375,11 +372,18 @@ def from_cc_dsl(spec: dict) -> Document:
                 cspec = dict(el)
                 if "col" in cspec:
                     col0 = int(cspec["col"]) - 1
+                else:
+                    while occupied_until.get(col0, -1) >= row_idx:
+                        col0 += 1
                 cell, w, h = make_cell(cspec, col0, row_style, area_set)
+                if min(col0, w, h) < 0:
+                    raise ValueError("col, span and rowspan must be positive")
+                for col in range(col0, col0 + w + 1):
+                    if occupied_until.get(col, -1) >= row_idx:
+                        raise ValueError(f"overlapping cells at row {row_idx + 1}, col {col + 1}")
+                    occupied_until[col] = row_idx + h
                 row.cells.append((col0, cell))
-                if w:
-                    doc.merges.append(Merge(r=row_idx, c=col0, w=w, columns_id=cid))
-                if h:
+                if w or h:
                     doc.merges.append(Merge(r=row_idx, c=col0, h=h, w=w, columns_id=cid))
                 col0 += 1 + w
             doc.rows.append(row)
@@ -419,14 +423,6 @@ def from_cc_dsl(spec: dict) -> Document:
     doc.vg_rows = row_idx
     doc.named_items.sort(key=lambda n: n.name.lower())
     return doc
-
-
-def _fill_fmt(doc: Document, fill: str) -> int:
-    for i, f in enumerate(doc.formats):
-        if f.props.get("fillType") == fill and len(f.props) == 1:
-            return i + 1
-    f = Format(); f.props["fillType"] = fill
-    return doc.add_format(f)
 
 
 def _cell_value(v, vt: str) -> tuple[str, str]:

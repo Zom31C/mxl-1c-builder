@@ -7,21 +7,28 @@ from __future__ import annotations
 
 import html
 import re
+from pathlib import Path
 from typing import Optional
 
 from .model import Document
+from .parameters import _TEMPLATE_RE, is_template, value_text
 
-_TEMPLATE_RE = re.compile(r"\[([A-Za-zА-Яа-яЁё_][\w.]*)\]")
-_MARKUP_RE = re.compile(r"<(/?)(b|i|u|font|fontsize|color|bgcolor|colorstyle)(?:\s+([^>]*))?>|</>")
+_MARKUP_RE = re.compile(r"<(/?)(b|i|u|s|font|fontsize|color|bgcolor|colorstyle)(?:\s+([^>]*))?>|</>")
 
 
-def _tfl_to_html(text: str) -> str:
+def _escape_text(text: str, values: Optional[dict] = None) -> str:
+    if values:
+        text = _TEMPLATE_RE.sub(lambda m: value_text(values.get(m[1], m[0])), text)
+    return html.escape(text).replace("\n", "<br>")
+
+
+def _tfl_to_html(text: str, values: Optional[dict] = None) -> str:
     """Convert MXL tfl markup to HTML (paired b/i/u close with </>)."""
     out = []
     stack = []
     pos = 0
     for m in _MARKUP_RE.finditer(text):
-        out.append(html.escape(text[pos:m.start()]))
+        out.append(_escape_text(text[pos:m.start()], values))
         pos = m.end()
         whole = m.group(0)
         if whole == "</>":
@@ -29,51 +36,52 @@ def _tfl_to_html(text: str) -> str:
                 out.append(f"</{stack.pop()}>")
             continue
         closing, tag, arg = m.group(1), m.group(2), m.group(3)
-        if tag in ("b", "i", "u"):
+        if tag in ("b", "i", "u", "s"):
             if closing:
                 if stack and stack[-1] == tag:
                     out.append(f"</{stack.pop()}>")
             else:
                 out.append(f"<{tag}>")
                 stack.append(tag)
-        elif tag == "font":
+        elif tag == "font" and re.fullmatch(r"[\w .-]+", arg or ""):
             out.append(f'<span style="font-family:{html.escape(arg or "")}">')
             stack.append("span")
-        elif tag == "fontsize":
+        elif tag == "fontsize" and re.fullmatch(r"\d+(?:\.\d+)?", arg or ""):
             out.append(f'<span style="font-size:{html.escape(arg or "")}pt">')
             stack.append("span")
-        elif tag == "color":
-            out.append(f'<span style="color:{html.escape(arg or "")}">')
+        elif tag in ("color", "bgcolor") and _color_css(arg or ""):
+            prop = "color" if tag == "color" else "background-color"
+            out.append(f'<span style="{prop}:{_color_css(arg)}">')
             stack.append("span")
-        elif tag == "bgcolor":
-            out.append(f'<span style="background:{html.escape(arg or "")}">')
-            stack.append("span")
-    out.append(html.escape(text[pos:]))
+    out.append(_escape_text(text[pos:], values))
     while stack:
         out.append(f"</{stack.pop()}>")
     return "".join(out)
 
 
-def _cell_html(cell, values: dict) -> str:
+def _cell_html(doc: Document, cell, values: dict) -> str:
     if cell.parameter is not None:
-        v = values.get(cell.parameter)
-        return html.escape(str(v)) if v is not None else f'<span style="color:#0a7">[{html.escape(cell.parameter)}]</span>'
-    src = cell.tfl if cell.tfl is not None else cell.tl
-    if not src:
-        return ""
-    text = next(iter(src.values()))
-    text = _TEMPLATE_RE.sub(lambda m: str(values.get(m.group(1), "[" + m.group(1) + "]")), text)
-    if cell.tfl is not None:
-        return _tfl_to_html(text)
-    return html.escape(text).replace("\n", "<br>")
+        if cell.parameter in values:
+            return _escape_text(value_text(values[cell.parameter]))
+        return f'<span style="color:#0a7">[{html.escape(cell.parameter)}]</span>'
+    lang = doc.languages.current or doc.languages.default
+    substitutions = values if is_template(doc, cell) else {}
+    if cell.tfl:
+        text = cell.tfl.get(lang, next(iter(cell.tfl.values())))
+        return _tfl_to_html(text, substitutions)
+    return _escape_text(cell.text(lang), substitutions)
 
 
 def _color_css(v: str) -> str:
-    if v.startswith("#"):
-        return v
-    if v.startswith("style:") or v.startswith("web:") or v.startswith("win:") or v.startswith("sysref:"):
-        return ""  # platform/system colors not resolvable offline
-    return v
+    v = v.removeprefix("web:")
+    return v if re.fullmatch(r"#[\dA-Fa-f]{6}|#[\dA-Fa-f]{3}|[A-Za-z]+", v) else ""
+
+
+def save_preview(doc: Document, output, values=None, title="MXL preview") -> None:
+    path = Path(output)
+    if path.suffix.lower() not in (".html", ".htm"):
+        raise ValueError("preview output must be an HTML file")
+    path.write_text(render_html(doc, values, title), encoding="utf-8")
 
 
 def render_html(doc: Document, values: Optional[dict] = None, title: str = "MXL preview") -> str:
@@ -88,19 +96,20 @@ def render_html(doc: Document, values: Optional[dict] = None, title: str = "MXL 
                 return int(f.props["width"])
         return 72
 
-    # merges lookup
+    height = doc.height or (max((r.index for r in doc.rows), default=-1) + 1)
+    width = max((cs.size for cs in doc.column_sets), default=0)
     merge_at = {}
-    for m in doc.merges:
-        merge_at[(m.r, m.c)] = m
     covered = set()
     for m in doc.merges:
-        for r in range(m.r, m.r + m.h + 1):
-            for c in range(m.c, m.c + m.w + 1):
+        if m.r < 0 or m.c < 0 or min(m.w, m.h) < 0:
+            continue
+        merge_at[(m.r, m.c)] = m
+        for r in range(m.r, min(height, m.r + m.h + 1)):
+            for c in range(m.c, min(width, m.c + m.w + 1)):
                 if (r, c) != (m.r, m.c):
                     covered.add((r, c))
 
     rows_html = []
-    height = doc.height or (max((r.index for r in doc.rows), default=-1) + 1)
     rows_by_idx = {r.index: r for r in doc.rows}
     for ri in range(height):
         r = rows_by_idx.get(ri)
@@ -120,9 +129,10 @@ def render_html(doc: Document, values: Optional[dict] = None, title: str = "MXL 
                 continue
             cell = cells_by_col.get(ci)
             m = merge_at.get((ri, ci))
-            span = (m.w + 1) if m else 1
-            rowspan = (m.h + 1) if m else 1
-            style = f"width:{col_width(cs, ci) / 8 * 7:.0f}px;" if cs else ""
+            span = min(ncols - ci, m.w + 1) if m else 1
+            rowspan = min(height - ri, m.h + 1) if m else 1
+            total_width = sum(col_width(cs, c) for c in range(ci, ci + span))
+            style = f"width:{total_width / 8 * 7:.0f}px;"
             inner = ""
             if cell:
                 f = doc.format(cell.f)
@@ -131,17 +141,20 @@ def render_html(doc: Document, values: Optional[dict] = None, title: str = "MXL 
                     if "font" in p:
                         fo = doc.fonts[int(p["font"])] if int(p["font"]) < len(doc.fonts) else None
                         if fo:
-                            style += f"font-family:{fo.face};font-size:{fo.height}pt;"
+                            if re.fullmatch(r"[\w .-]+", fo.face):
+                                style += f"font-family:{fo.face};"
+                            style += f"font-size:{float(fo.height):g}pt;"
                             if fo.bold:
                                 style += "font-weight:bold;"
                             if fo.italic:
                                 style += "font-style:italic;"
                             if fo.underline:
                                 style += "text-decoration:underline;"
-                    if "horizontalAlignment" in p:
+                    if p.get("horizontalAlignment") in ("Left", "Right", "Center", "Justify"):
                         style += f"text-align:{p['horizontalAlignment'].lower()};"
-                    if "verticalAlignment" in p:
-                        style += f"vertical-align:{p['verticalAlignment'].lower()};"
+                    va = {"Top": "top", "Center": "middle", "Bottom": "bottom"}.get(p.get("verticalAlignment"))
+                    if va:
+                        style += f"vertical-align:{va};"
                     if "backColor" in p:
                         cc = _color_css(p["backColor"])
                         if cc:
@@ -162,10 +175,10 @@ def render_html(doc: Document, values: Optional[dict] = None, title: str = "MXL 
                         ln = doc.lines[li] if li < len(doc.lines) else None
                         if ln and ln.style != "None":
                             style += "border:1px solid #000;"
-                inner = _cell_html(cell, values)
+                inner = _cell_html(doc, cell, values)
             attrs = f' colspan="{span}"' if span > 1 else ""
             attrs += f' rowspan="{rowspan}"' if rowspan > 1 else ""
-            cells_html.append(f'<td{attrs} style="{style}">{inner}</td>')
+            cells_html.append(f'<td{attrs} style="{html.escape(style)}">{inner}</td>')
             ci += span
         rows_html.append(f'<tr style="{rh}">{"".join(cells_html)}</tr>')
 

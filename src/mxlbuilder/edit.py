@@ -5,50 +5,17 @@ everything not touched (formats, drawings, palettes). Word edits use python-docx
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Optional, Union
 
 from . import read_document, write_document
-from .model import Area, Cell, Format, Merge, NamedItem, Row
+from .model import Merge
 from . import parameters as P
 
 
 # ---------------------------------------------------------------------------
 # MXL editing
 # ---------------------------------------------------------------------------
-
-def _ensure_cell(doc, row: int, col: int) -> Cell:
-    r = doc.row(row)
-    if r is None:
-        r = Row(index=row)
-        doc.rows.append(r)
-        doc.rows.sort(key=lambda x: x.index)
-        doc.height = max(doc.height, row + 1)
-        doc.vg_rows = doc.height
-    c = r.cell(col)
-    if c is None:
-        c = Cell()
-        r.set_cell(col, c)
-    return c
-
-
-def _apply_props(doc, cell: Cell, props: dict) -> None:
-    fmt = doc.format(cell.f)
-    if fmt is None:
-        fmt = Format()
-        cell.f = doc.add_format(fmt)
-    else:
-        # clone to avoid mutating a shared palette entry
-        nf = Format()
-        nf.props = dict(fmt.props)
-        cell.f = doc.add_format(nf)
-        fmt = nf
-    for k, v in props.items():
-        if k in ("bold", "italic", "face", "size", "underline"):
-            continue  # font-level handled separately
-        fmt.props[k] = str(v) if not isinstance(v, (dict,)) else v
-
 
 def edit_mxl(path: Union[str, Path], operations: list, output: Optional[str] = None) -> dict:
     """Apply lossless edit operations to an MXL/XML layout.
@@ -58,49 +25,49 @@ def edit_mxl(path: Union[str, Path], operations: list, output: Optional[str] = N
       set_tfl {row,col,tfl}              set_parameter {row,col,name,detail?}
       set_format {row,col,props:{...}}   set_row_height {row,height}
       set_cell_font {row,col,face?,size?,bold?,italic?,underline?}
+      rename_parameter {old,new}
       add_area {name,rows?|rect?|columns?,columns_id?}
       remove_area {name}                 rename_area {old,new}
       add_merge {r,c,h?,w?}              set_column_width {col,width,columns_id?}
-      delete_row {row}                   clear_cell {row,col}
+      delete_row {row,shift?}            clear_cell {row,col}
     """
     doc = read_document(path)
     applied = []
     for op in operations:
+        if not isinstance(op, dict):
+            raise ValueError("each edit operation must be an object")
         t = op.get("op") or op.get("type")
         if t == "set_text":
-            c = _ensure_cell(doc, op["row"], op["col"])
-            c.tl = {"ru": op["text"]}; c.tfl = None; c.parameter = None
+            c = doc.ensure_cell(op["row"], op["col"])
+            P.set_content(doc, c, text=op["text"])
         elif t == "set_tfl":
-            c = _ensure_cell(doc, op["row"], op["col"])
-            c.tfl = {"ru": op["tfl"]}; c.tl = None; c.parameter = None
+            c = doc.ensure_cell(op["row"], op["col"])
+            text = op["tfl"]
+            mode = "Template" if P._TEMPLATE_RE.search(text) else "Text"
+            P.set_content(doc, c, tfl=text, fill_type=mode)
+        elif t == "rename_parameter":
+            P.rename_parameter(doc, op["old"], op["new"])
         elif t == "set_template":
             P.set_template(doc, op["row"], op["col"], op["text"])
         elif t == "set_parameter":
             P.set_parameter(doc, op["row"], op["col"], op["name"], op.get("detail"))
         elif t == "set_format":
-            c = _ensure_cell(doc, op["row"], op["col"])
-            _apply_props(doc, c, op.get("props", {}))
+            c = doc.ensure_cell(op["row"], op["col"])
+            c.f = doc.derive_format(c.f, **op.get("props", {}))
         elif t == "set_cell_font":
-            c = _ensure_cell(doc, op["row"], op["col"])
+            c = doc.ensure_cell(op["row"], op["col"])
             from .model import Font
             cur = doc.format(c.f)
             fi = int(cur.props["font"]) if cur and "font" in cur.props else None
-            base = doc.fonts[fi] if fi is not None and fi < len(doc.fonts) else Font()
+            base = doc.fonts[fi] if fi is not None and 0 <= fi < len(doc.fonts) else Font()
             nf = Font(face=op.get("face", base.face), height=op.get("size", base.height),
                       bold=op.get("bold", base.bold), italic=op.get("italic", base.italic),
                       underline=op.get("underline", base.underline), strikeout=base.strikeout)
             nfi = doc.add_font(nf)
-            fmt = Format()
-            if cur:
-                fmt.props = dict(cur.props)
-            fmt.props["font"] = str(nfi)
-            c.f = doc.add_format(fmt)
+            c.f = doc.derive_format(c.f, font=nfi)
         elif t == "set_row_height":
-            r = doc.row(op["row"])
-            if r is None:
-                r = Row(index=op["row"]); doc.rows.append(r); doc.rows.sort(key=lambda x: x.index)
-            fmt = Format(); fmt.props["height"] = str(int(op["height"]))
-            r.f = doc.add_format(fmt)
+            r = doc.ensure_row(op["row"])
+            r.f = doc.derive_format(r.f, height=int(op["height"]))
         elif t == "add_area":
             P.add_area(doc, op["name"], rows=tuple(op["rows"]) if "rows" in op else None,
                        rect=tuple(op["rect"]) if "rect" in op else None,
@@ -108,23 +75,36 @@ def edit_mxl(path: Union[str, Path], operations: list, output: Optional[str] = N
             if op.get("columns_id"):
                 doc.named(op["name"]).area.columns_id = op["columns_id"]
         elif t == "remove_area":
+            if not doc.named(op["name"]):
+                raise ValueError(f"unknown area {op['name']}")
             doc.named_items = [n for n in doc.named_items if n.name != op["name"]]
         elif t == "rename_area":
             ni = doc.named(op["old"])
-            if ni:
-                ni.name = op["new"]
-                doc.named_items.sort(key=lambda n: n.name.lower())
+            if not ni:
+                raise ValueError(f"unknown area {op['old']}")
+            if any(n is not ni and n.name.casefold() == op["new"].casefold() for n in doc.named_items):
+                raise ValueError(f"duplicate area {op['new']}")
+            ni.name = op["new"]
+            doc.named_items.sort(key=lambda n: n.name.lower())
         elif t == "add_merge":
             doc.merges.append(Merge(r=op["r"], c=op["c"], h=op.get("h", 0), w=op.get("w", 0),
                                     columns_id=op.get("columns_id")))
         elif t == "set_column_width":
             cid = op.get("columns_id")
             cs = next((c for c in doc.column_sets if c.id == cid), None) if cid else doc.column_sets[0]
-            fmt = Format(); fmt.props["width"] = str(int(op["width"]))
-            cs.columns[op["col"]] = doc.add_format(fmt)
+            if cs is None or op["col"] < 0:
+                raise ValueError(f"invalid column or column set: {op}")
+            idx = cs.columns.get(op["col"], 0)
+            cs.columns[op["col"]] = doc.derive_format(idx, width=int(op["width"]))
             cs.size = max(cs.size, op["col"] + 1)
         elif t == "delete_row":
-            doc.rows = [r for r in doc.rows if r.index != op["row"]]
+            index = op["row"]
+            if op.get("shift", False):
+                from .fill import delete_row
+                delete_row(doc, index)
+            elif doc.row(index) is not None:
+                target = doc.ensure_row(index)
+                doc.rows.remove(target)
         elif t == "clear_cell":
             r = doc.row(op["row"])
             if r:
@@ -135,7 +115,7 @@ def edit_mxl(path: Union[str, Path], operations: list, output: Optional[str] = N
     out = output or str(path)
     write_document(doc, out)
     return {"output": str(Path(out).resolve()), "applied": applied,
-            "parameters": doc.parameters(), "areas": [n.name for n in doc.named_items]}
+            "parameters": doc.parameters(include_templates=True), "areas": [n.name for n in doc.named_items]}
 
 
 # ---------------------------------------------------------------------------
@@ -168,17 +148,30 @@ def edit_word(path: Union[str, Path], operations: list, output: Optional[str] = 
         t = op.get("op") or op.get("type")
         if t == "replace_text":
             find, repl = op["find"], op["replace"]
+            import re
+            from .convert.word import replace_runs
+            if not find:
+                raise ValueError("find must not be empty")
+            pattern = re.compile(re.escape(find))
+
+            def replace_paragraph(p):
+                runs = p.runs
+                texts = replace_runs([r.text for r in runs], pattern, lambda m: repl)
+                for run, text in zip(runs, texts):
+                    if run.text != text:
+                        run.text = text
+
             for p in paragraphs():
-                for run in p.runs:
-                    if find in run.text:
-                        run.text = run.text.replace(find, repl)
+                replace_paragraph(p)
             for tb in tables():
+                seen = set()
                 for row in tb.rows:
                     for cell in row.cells:
+                        if cell._tc in seen:
+                            continue
+                        seen.add(cell._tc)
                         for p in cell.paragraphs:
-                            for run in p.runs:
-                                if find in run.text:
-                                    run.text = run.text.replace(find, repl)
+                            replace_paragraph(p)
         elif t == "set_paragraph_text":
             ps = paragraphs()
             p = ps[op["index"]]

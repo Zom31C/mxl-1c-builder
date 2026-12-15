@@ -126,7 +126,25 @@ Inline-форматирование в одной ячейке MXL (имитац
 Точечные операции над существующим MXL/XML (остальное сохраняется):
 `set_text`, `set_tfl`, `set_template`, `set_parameter`, `set_format`, `set_cell_font`,
 `set_row_height`, `add_area`, `remove_area`, `rename_area`, `add_merge`, `set_column_width`,
-`delete_row`, `clear_cell`. Доступны через MCP `mxl_edit` и модуль `mxlbuilder.edit`.
+`delete_row`, `clear_cell`, `rename_parameter`. Доступны через CLI `edit --ops файл.json`,
+MCP `mxl_edit` и модуль `mxlbuilder.edit`. Для удаления строки и переноса следующих строк,
+областей и объединений используйте `{"op":"delete_row","row":3,"shift":true}`.
+
+## Заполнение из JSON
+
+В `values` передайте общие значения. В `repeat` передайте список записей по имени области типа
+`Rows`. Каждая запись создаёт копию области и переопределяет общие значения внутри неё.
+Пустой список удаляет область. Даты, суммы и итог передавайте в нужном для печати виде.
+
+```bash
+mxlbuilder check-data invoice.mxl --data examples/invoice-data.json
+mxlbuilder fill invoice.mxl invoice-filled.mxl --data examples/invoice-data.json
+```
+
+Значения подставляются текстом. При пропущенных параметрах файл не записывается.
+Сдвиг строк ограничен для макетов с рисунками, примечаниями, сворачиваемыми группами строк
+или объединениями через границу повторяемой области. Подстановка без сдвига доступна
+и в таких макетах. См. [пример макета](../examples/invoice.json) и [данные](../examples/invoice-data.json).
 
 ## Word: инспекция и правка корректности
 

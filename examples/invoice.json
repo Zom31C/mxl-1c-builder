@@ -1,0 +1,20 @@
+{
+  "columns": 3,
+  "columnWidths": {"0": 280, "1": 100, "2": 140},
+  "fonts": {"title": {"bold": true, "size": 14}, "bold": {"bold": true}},
+  "styles": {
+    "title": {"font": "title", "textColor": "#164562"},
+    "header": {"font": "bold", "backColor": "#E2EDF3", "border": "Solid"},
+    "item": {"border": "Solid", "wrap": true},
+    "number": {"border": "Solid", "hAlign": "Right"},
+    "total": {"font": "bold", "hAlign": "Right", "backColor": "#E2EDF3"}
+  },
+  "rows": [
+    {"height": 100, "cells": [{"text": "Счёт № [Номер] от [Дата]", "style": "title", "merge": 2}]},
+    {"cells": [{"text": "Покупатель — [Покупатель]", "merge": 2}]},
+    {"cells": [{"text": "Наименование", "style": "header"}, {"text": "Количество", "style": "header"}, {"text": "Сумма, ₽", "style": "header"}]},
+    {"cells": [{"parameter": "Товар", "style": "item"}, {"parameter": "КоличествоТовара", "style": "number"}, {"parameter": "Сумма", "style": "number"}]},
+    {"cells": [{"text": "Итого, ₽", "style": "total", "merge": 1}, {"parameter": "Итого", "style": "total"}]}
+  ],
+  "areas": {"Шапка": {"rows": [0, 2]}, "Строка": {"rows": [3, 3]}, "Итого": {"rows": [4, 4]}}
+}

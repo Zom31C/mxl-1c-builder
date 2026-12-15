@@ -49,7 +49,9 @@ mxlbuilder serve
 | Инструмент | Назначение |
 |---|---|
 | `mxl_inspect` | структура: области, параметры, форматы, размеры + **карта параметр→ячейки→область** |
-| `mxl_edit` | **lossless-правка MXL/XML**: set_text/set_tfl/set_template/set_parameter/set_format/set_cell_font/set_row_height/add_area/remove_area/rename_area/add_merge/set_column_width/delete_row/clear_cell |
+| `mxl_edit` | Точечная правка MXL/XML. Включает `rename_parameter` с полями `old`, `new` и `delete_row` с опцией `shift`. |
+| `mxl_check_data` | Проверяет общие значения и записи по именованным областям, возвращает пропущенные и лишние поля. |
+| `mxl_fill` | Создаёт отдельный статический MXL/XML с общими значениями `values` и повторяемыми областями `repeat`. |
 | `mxl_add_parameters` | добавить параметры/области, авто-параметризация |
 | `mxl_convert` | `.mxl` ↔ `Template.xml` |
 | `word_inspect` | структура Word: абзацы (стиль/текст/выравнивание/runs), таблицы (ячейки/span/заливка/ширины) |
