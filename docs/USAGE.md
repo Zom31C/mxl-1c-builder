@@ -156,3 +156,51 @@ mxlbuilder fill invoice.mxl invoice-filled.mxl --data examples/invoice-data.json
   inline-параметры/шаблоны, авто-области по заголовкам).
 - `mxl_merge_words` — несколько Word-вариантов (4/5/6 колонок, разные шапки) → один MXL
   с раздельными раскладками колонок и областями с префиксом.
+
+## MXL JSON v2 и SQLite
+
+```bash
+mxlbuilder export layout.mxl layout.json
+mxlbuilder export layouts output --mode semantic
+mxlbuilder export Template.xml editable.json --mode compact
+mxlbuilder validate-json layout.json
+mxlbuilder build layout.json restored.mxl
+mxlbuilder diff layout.mxl restored.mxl
+mxlbuilder from-db base.db "CommonTemplate/Счёт" layout.json
+mxlbuilder from-db base.db "CommonTemplate/Счёт" layout.mxl --original
+```
+
+- `full` сохраняет модель документа, языки, типы значений, служебные блоки, группы,
+  колонтитулы и ресурсы. Отдельные картинки доступны по SHA-256. В автономном файле
+  есть base64, в базе байты берутся из `mxl_resources`. Поле `diagnostics.opaque`
+  перечисляет блоки, для которых полностью поддерживается только перенос исходной записи.
+- `compact` предназначен для правки через Builder. В ячейке остаётся один язык.
+  Поле `diagnostics.omitted` перечисляет обнаруженные ограничения проекции.
+- `semantic` оставляет текст, типизированные значения, параметры, объединения и области
+  для поиска и анализа. Сборка такого документа отклоняется.
+
+По умолчанию CLI и `mxl_to_json` выбирают `full`. Команда `export` для каталога обходит
+вложенные `.mxl` и `Template.xml`, повторяет структуру папок и сообщает об ошибках по файлам.
+Схема лежит в `src/mxlbuilder/mxl-v2.schema.json`. Координаты отсчитываются от нуля.
+Поле `analysis.parameterMap` хранит все вхождения параметров в ячейках, включая
+подстановки, расшифровки и параметры картинок. `analysis.areaParameters` группирует имена
+по областям. После правок экспорт пересчитывает эти данные. Числа в типизированных
+значениях хранятся строками, чтобы сохранить точность.
+
+`metadata.sourceSha256` идентифицирует входной файл. `structureSha256` вычисляется по
+содержимому и геометрии смысловой проекции без шрифтов и цветов. Это способ подобрать
+кандидатов для сравнения. Проверяйте изменения с помощью `diff`.
+
+`from-db` принимает внутренний путь `meta_object.path` в 1confdb-knw (схема 17).
+Параметр `--original` возвращает исходные байты, включая исходный формат XML или MXL.
+Без него команда восстанавливает модель по JSON и ресурсам и записывает файл по расширению.
+Сохраняйте исходный формат для сложных макетов. Бинарные служебные записи и оформление
+платформы могут потеряться при смене формата. Для воспроизведения исходного файла байт
+в байт используйте только `--original`.
+
+```python
+from mxlbuilder import export_document, read_confdb, document_from_dict
+doc = read_confdb("base.db", "CommonTemplate/Счёт")
+spec = export_document(doc, "full")
+restored = document_from_dict(spec)
+```

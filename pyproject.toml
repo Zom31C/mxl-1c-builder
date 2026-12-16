@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mxlbuilder"
-version = "0.1.0"
+version = "0.2.0"
 description = "Build 1C MXL spreadsheet layouts (print forms) from Excel/Markdown/Word/HTML with parameters, via MCP stdio for LLMs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,6 +22,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
+    "jsonschema>=4.18",
     "lxml>=4.9",
     "openpyxl>=3.1",
     "python-docx>=1.1",
@@ -42,6 +43,9 @@ mxlbuilder-server = "mxlbuilder.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+mxlbuilder = ["mxl-v2.schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

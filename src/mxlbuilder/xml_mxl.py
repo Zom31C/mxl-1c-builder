@@ -15,7 +15,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, Union
 
-from lxml import etree
+from ._xml_backend import parse_xml, raw_xml
 
 from .model import (
     DOCUMENT_TAG_ORDER, FORMAT_TAG_ORDER, HEADER_SLOTS, PRINT_SETTINGS_ORDER,
@@ -52,7 +52,7 @@ def _d(tag: str) -> str:
 
 
 def _local(el) -> str:
-    return etree.QName(el).localname
+    return el.tag.rsplit("}", 1)[-1]
 
 
 def _text(el) -> str:
@@ -132,10 +132,7 @@ def read_xml(source: Union[str, Path, bytes]) -> Document:
         data = Path(source).read_bytes()
     else:
         data = source
-    parser = etree.XMLParser(resolve_entities=False, no_network=True)
-    root = etree.fromstring(_protect_cr(data), parser)
-    if root.getroottree().docinfo.doctype:
-        raise ValueError("DTD declarations are not supported in spreadsheet XML")
+    root = parse_xml(_protect_cr(data))
     if root.tag != _d("document"):
         raise ValueError(
             f"not a spreadsheet document: root <{_local(root)}> "
@@ -450,7 +447,7 @@ def _read_font(el) -> Font:
 def _raw_element(el) -> str:
     """Serialize an element verbatim, dropping ns declarations that the
     document root already provides (lxml re-declares them on the subtree)."""
-    raw = etree.tostring(el, encoding="unicode", with_tail=False)
+    raw = raw_xml(el)
     end = raw.index(">")
     head = raw[:end]
     for prefix, ns in ROOT_NSMAP.items():

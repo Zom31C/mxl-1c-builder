@@ -42,7 +42,10 @@ mxlbuilder serve
 | Инструмент | Назначение |
 |---|---|
 | `mxl_build` | сборка из JSON DSL (0-based ключи + `page`/`Nx`/`columnSets`) |
-| `mxl_from_json` / `mxl_to_json` | компиляция / декомпиляция DSL |
+| `mxl_to_json` / `mxl_from_json` | экспорт v2 (full, compact, semantic) и сборка full или compact |
+| `mxl_from_db` | чтение макета по пути объекта в 1confdb-knw |
+| `mxl_diff` | сравнение двух макетов |
+| `mxl_export` | экспорт файла или каталога в JSON |
 | `mxl_from_cc_dsl` / `mxl_to_cc_dsl` | **совместимость с DSL cc-1c-skills** (`/mxl-compile`): импорт/экспорт area-centric 1-based DSL, `columnSets`, `valueType`, `page`+`Nx` |
 
 ### Инспекция и правка

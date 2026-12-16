@@ -275,6 +275,11 @@ class Builder:
     # ---- DSL --------------------------------------------------------------
     @classmethod
     def from_dict(cls, spec: dict) -> "Builder":
+        if "schemaVersion" in spec or "mode" in spec:
+            from .json_v2 import check_spec
+            check_spec(spec)
+            if spec["mode"] != "compact":
+                raise ValueError("Builder accepts compact specs only. Use document_from_dict for full JSON")
         b = cls(columns=spec.get("columns", 0), language=spec.get("language", "ru"))
         b.doc.template_mode = spec.get("templateMode", True)
         df = spec.get("defaultFont")
@@ -374,7 +379,12 @@ def _apply_print(doc: Document, p: dict) -> None:
         doc.print_settings[tag] = str(v)
 
 
-def document_to_dict(doc: Document) -> dict:
+def document_to_dict(doc: Document, mode: str = "compact") -> dict:
+    from .json_export import export_document
+    return export_document(doc, mode)
+
+
+def _compact(doc: Document) -> dict:
     """Serialize a Document to the compact JSON DSL (for LLM inspection/edit)."""
     fonts = {}
     for i, f in enumerate(doc.fonts):
@@ -453,5 +463,5 @@ def document_to_dict(doc: Document) -> dict:
                     **({"columnSet": m.columns_id} if m.columns_id else {})} for m in doc.merges],
         "areas": areas,
         "print": dict(doc.print_settings),
-        "parameters": doc.parameters(),
+        "parameters": doc.parameters(include_templates=True),
     }

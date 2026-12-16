@@ -1,0 +1,486 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MXL JSON v2",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "mode": {
+      "enum": [
+        "full",
+        "compact",
+        "semantic"
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "sourceFormat": {
+          "enum": [
+            "model",
+            "xml",
+            "mxl"
+          ]
+        },
+        "structureSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sourceSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "sourceFormat",
+        "structureSha256"
+      ]
+    },
+    "analysis": {
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "areaParameters": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "parameterMap": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/location"
+            }
+          }
+        }
+      },
+      "required": [
+        "parameters",
+        "areaParameters",
+        "parameterMap"
+      ]
+    },
+    "diagnostics": {
+      "type": "object",
+      "properties": {
+        "omitted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "opaque": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "omitted",
+        "opaque"
+      ]
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/row"
+      }
+    },
+    "merges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "r": {
+            "type": "integer"
+          },
+          "c": {
+            "type": "integer"
+          },
+          "h": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "w": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "r",
+          "c",
+          "h",
+          "w"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "mode",
+    "metadata",
+    "analysis",
+    "diagnostics",
+    "height",
+    "rows",
+    "merges"
+  ],
+  "$defs": {
+    "location": {
+      "type": "object",
+      "properties": {
+        "row": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "enum": [
+            "template",
+            "parameter",
+            "picture",
+            "detail"
+          ]
+        },
+        "areas": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "row",
+        "col",
+        "kind",
+        "areas"
+      ]
+    },
+    "row": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "indexTo": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cells": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cell"
+          }
+        },
+        "columnSet": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "cells"
+      ]
+    },
+    "cell": {
+      "type": "object",
+      "properties": {
+        "col": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parameter": {
+          "type": "string"
+        },
+        "detailParameter": {
+          "type": "string"
+        },
+        "pictureParameter": {
+          "type": "string"
+        },
+        "text": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "richText": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "value": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/typed"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        }
+      },
+      "required": [
+        "col"
+      ]
+    },
+    "typed": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "value"
+      ]
+    },
+    "resource": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "base64": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "size"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "full"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "columnSets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "columns": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "required": [
+                "size",
+                "columns"
+              ]
+            },
+            "minItems": 1
+          },
+          "languages": {
+            "type": "object",
+            "properties": {
+              "default": {
+                "type": "string"
+              },
+              "languages": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            },
+            "required": [
+              "default",
+              "languages"
+            ]
+          },
+          "styles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "props": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "props"
+              ]
+            }
+          },
+          "fonts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "pictures": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "drawings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            }
+          },
+          "namedItems": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "rowGroups": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "columnGroups": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "resources": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/resource"
+            },
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "cells": {
+                  "type": "array",
+                  "items": {
+                    "properties": {
+                      "text": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      },
+                      "value": {
+                        "$ref": "#/$defs/typed"
+                      },
+                      "style": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "columnSets",
+          "languages",
+          "styles",
+          "fonts",
+          "lines",
+          "pictures",
+          "drawings",
+          "headers",
+          "namedItems",
+          "rowGroups",
+          "columnGroups",
+          "resources",
+          "rows"
+        ]
+      },
+      "else": {
+        "type": "object",
+        "properties": {
+          "areas": {
+            "type": "object"
+          },
+          "columns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "areas",
+          "columns"
+        ]
+      }
+    }
+  ]
+}

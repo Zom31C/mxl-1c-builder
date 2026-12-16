@@ -8,7 +8,8 @@ from pathlib import Path
 from lxml.etree import XMLSyntaxError
 
 from . import read_document, write_document, check_data, fill_document
-from .builder import Builder
+from .json_export import MODES
+from .json_v2 import compare_documents, document_from_dict, export_path, validate_json
 from .convert import convert
 from . import parameters as P
 
@@ -35,6 +36,22 @@ def main(argv=None) -> int:
 
     i = sub.add_parser("inspect", help="inspect a .mxl/.xml layout")
     i.add_argument("path")
+
+    x = sub.add_parser("export", help="export MXL/Template.xml or a directory to JSON v2")
+    x.add_argument("source")
+    x.add_argument("output")
+    x.add_argument("--mode", choices=MODES, default="full")
+    j = sub.add_parser("validate-json", help="validate an export against the MXL v2 schema")
+    j.add_argument("spec")
+    d = sub.add_parser("diff", help="compare two spreadsheet layouts")
+    d.add_argument("before")
+    d.add_argument("after")
+    db = sub.add_parser("from-db", help="read a layout by meta_object.path from 1confdb-knw")
+    db.add_argument("database")
+    db.add_argument("path")
+    db.add_argument("output")
+    db.add_argument("--original", action="store_true", help="restore source bytes exactly")
+    db.add_argument("--mode", choices=MODES, default="full", help="projection for .json output")
 
     b = sub.add_parser("build", help="build from a JSON DSL spec")
     b.add_argument("spec", help="JSON file or inline JSON")
@@ -87,9 +104,34 @@ def _run(args) -> int:
     elif args.cmd == "inspect":
         from .server import mxl_inspect
         print(json.dumps(mxl_inspect(args.path), ensure_ascii=False, indent=2))
+    elif args.cmd == "from-db":
+        from . import atomic_write, export_document, read_confdb
+        out = Path(args.output)
+        if out.resolve() == Path(args.database).resolve():
+            raise ValueError("output must not overwrite the database")
+        result = read_confdb(args.database, args.path, original=args.original)
+        if args.original:
+            atomic_write(out, result)
+        elif out.suffix.lower() == ".json":
+            atomic_write(out, json.dumps(export_document(result, args.mode), ensure_ascii=False).encode("utf-8"))
+        elif out.suffix.lower() in (".mxl", ".xml"):
+            write_document(result, out)
+        else:
+            raise ValueError("expected .mxl, .xml or .json output")
+        print(json.dumps({"output": str(out)}, ensure_ascii=False))
+    elif args.cmd == "export":
+        report = export_path(args.source, args.output, args.mode)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return int(bool(report["errors"]))
+    elif args.cmd == "validate-json":
+        validate_json(_json(args.spec))
+        print(json.dumps({"valid": True}))
+    elif args.cmd == "diff":
+        print(json.dumps(compare_documents(read_document(args.before), read_document(args.after)),
+                         ensure_ascii=False, indent=2))
     elif args.cmd == "build":
         spec = _json(args.spec)
-        doc = Builder.from_dict(spec).build()
+        doc = document_from_dict(spec)
         write_document(doc, args.output)
         print(json.dumps({"output": args.output, "rows": doc.height,
                           "parameters": doc.parameters(include_templates=True)}, ensure_ascii=False, indent=2))

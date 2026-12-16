@@ -14,14 +14,15 @@ Payloads follow in ascending bit order; combinations sum (e.g. 20 = 4+16).
 """
 from __future__ import annotations
 
+import base64
 import re
 import struct
 from pathlib import Path
 from typing import Optional, Union
 
 from .model import (
-    Area, Cell, ColumnSet, Document, Font, Format, HorizontalUnmerge, LangInfo,
-    LanguageSettings, Line, Merge, NamedItem, Row, VerticalUnmerge,
+    Area, Cell, ColumnSet, Document, Drawing, Font, Format, Group, HeaderFooter, HorizontalUnmerge, LangInfo,
+    LanguageSettings, Line, Merge, NamedItem, Note, Picture, Row, VerticalUnmerge,
 )
 from .v8serial import Atom, Value, V8ParseError, dump, parse
 
@@ -188,13 +189,16 @@ def _typed_to_value(payload: list) -> Optional[tuple[str, str]]:
             val = val.text
         if kind == "B":
             return (xsi, "true" if val else "false")
+        if kind == "D" and str(val).isdigit() and 1 <= len(str(val)) <= 14:
+            s = str(val).zfill(14)
+            return (xsi, f"{s[:4]}-{s[4:6]}-{s[6:8]}T{s[8:10]}:{s[10:12]}:{s[12:]}")
         return (xsi, str(val))
     return None
 
 
 def _loc_to_tl(loc: list) -> dict[str, str]:
-    # {nLangs, hasText, {lang, text}...}
-    if len(loc) >= 2 and _num(loc[1]) == 1:
+    # {version, number of translations, {lang, text}...}
+    if len(loc) >= 2 and (_num(loc[1]) or 0) > 0:
         out: dict[str, str] = {}
         for item in loc[2:]:
             if _is_list(item) and len(item) >= 2:
@@ -257,6 +261,18 @@ def parse_cell(fields: list) -> Cell:
     if marker & 32:
         # A note follows localized text and precedes the rich-text flag.
         cell.binary_note = fields[j:j + 3]
+        if len(cell.binary_note) == 3:
+            title, _, anchor = cell.binary_note
+            if (isinstance(title, list) and isinstance(anchor, list) and len(anchor) >= 12
+                    and isinstance(anchor[0], list) and len(anchor[0]) >= 2 and anchor[1] == 6
+                    and all(isinstance(n, int) for n in anchor[2:12])):
+                cell.note = Note(
+                    text=_loc_to_tl(title), format_index=_num(anchor[0][1]) or 0,
+                    begin_column=anchor[2], begin_row=anchor[3],
+                    begin_column_offset=anchor[4], begin_row_offset=anchor[5],
+                    end_column=anchor[6], end_row=anchor[7],
+                    end_column_offset=anchor[8], end_row_offset=anchor[9],
+                    id=anchor[10], auto_size=bool(anchor[11]))
         j += 3
     if marker & 16:
         # v10+: trailing flag; 1 means a formatted-text (tfl) container follows
@@ -280,7 +296,10 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
     if cell.value is not None or (cell.typed is not None and cell.default is None and cell.r is None):
         if cell.typed is not None:
             marker |= 2
-            out.append([cell.typed[0], cell.typed[1]])
+            kind, val = cell.typed
+            if kind == "D" and isinstance(val, int):
+                val = Atom(str(val).zfill(14))
+            out.append([kind, val])
         elif cell.value is not None:
             marker |= 2
             kind = XSI_TYPED.get(cell.value[0], "S")
@@ -293,6 +312,8 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
                         val = float(val)  # type: ignore[arg-type]
                     except (TypeError, ValueError):
                         kind = "S"
+            elif kind == "D" and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", str(val)):
+                val = Atom(re.sub(r"\D", "", str(val)))
             elif kind == "B":
                 val = 1 if val == "true" else 0
             out.append([kind, val])
@@ -322,7 +343,7 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
         marker |= 16
         loc: list = [1, 1, ["", cell.parameter]]
         if cell.tl:
-            loc[0] = len(cell.tl) + 1
+            loc[1] = len(cell.tl) + 1
             for lang, text in cell.tl.items():
                 loc.append([lang, text])
         out.append(loc)
@@ -333,7 +354,7 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
         marker |= 16
         plain = cell.tl if cell.tl else {l: _strip_markup(t) for l, t in cell.tfl.items()}
         if plain:
-            tl_loc = [len(plain), 1]
+            tl_loc = [1, len(plain)]
             for lang, text in plain.items():
                 tl_loc.append([lang, text])
         else:
@@ -341,14 +362,14 @@ def cell_to_value(cell: Cell, version: int = 10) -> list:
         out.append(tl_loc)
         if version >= 10:
             out.append(1)  # formatted-text flag
-            tfl_loc = [len(cell.tfl), 1]
+            tfl_loc = [1, len(cell.tfl)]
             for lang, text in cell.tfl.items():
                 tfl_loc.append([lang, text])
             out.append([1, tfl_loc, 1])
     elif cell.tl is not None:
         marker |= 16
         if cell.tl:
-            loc = [len(cell.tl), 1]
+            loc = [1, len(cell.tl)]
             for lang, text in cell.tl.items():
                 loc.append([lang, text])
             out.append(loc)
@@ -523,9 +544,9 @@ def format_to_value(fmt: Format, colors: list[str], use_raw: bool = True,
 
 def _numfmt_index(numfmts: list, ml) -> int:
     """Add a localized format string to the numfmt table; return its 0-based index.
-    Record form: [1, hasText, {lang, text}...]."""
+    Record form: [1, count, {lang, text}...]."""
     if isinstance(ml, dict):
-        rec = [1, 1 if ml else 0]
+        rec = [1, len(ml)]
         for lang, text in ml.items():
             rec.append([lang, text])
     else:
@@ -538,16 +559,7 @@ def _numfmt_index(numfmts: list, ml) -> int:
 
 
 def _numfmt_to_ml(rec: list) -> dict:
-    """numfmt record [1, hasText, {lang,text}...] -> localized dict."""
-    if len(rec) >= 2 and _num(rec[1]) == 1:
-        out: dict = {}
-        for item in rec[2:]:
-            if _is_list(item) and len(item) >= 2:
-                lang, text = _str(item[0]), _str(item[1])
-                if lang is not None:
-                    out[lang] = text or ""
-        return out
-    return {}
+    return _loc_to_tl(rec)
 
 
 # --- input-field value types: valueType XML <-> Pattern table entry ----------
@@ -768,7 +780,8 @@ def _column_group(v: Value) -> Optional[tuple[int, str, dict[int, int]]]:
     cols: dict[int, int] = {}
     for k in range(npairs):
         col, fi = _num(v[4 + 2 * k]), _num(v[5 + 2 * k])
-        if col is None or fi is None or col < 0 or fi < 0:
+        # 1C uses column -1 for the default format of this column set.
+        if col is None or fi is None or col < -1 or fi < 0:
             return None
         cols[col] = fi
     return n, guid, cols
@@ -920,7 +933,7 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
     cg = _column_group(root[i]) if i < len(root) else None
     if cg is not None:
         n, guid, cols = cg
-        main = ColumnSet(size=n, columns=cols)  # type: ignore[arg-type]
+        main = ColumnSet(size=n, columns=cols, format_index=cols.pop(-1, None))
         doc.column_sets = [main]
         i += 1
         if i < len(root) and _num(root[i]) is not None:
@@ -939,7 +952,8 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
             if ok:
                 i += 1 + k
                 for gn, gguid, gcols in groups:
-                    doc.column_sets.append(ColumnSet(size=gn, columns=gcols, id=gguid))  # type: ignore[arg-type]
+                    doc.column_sets.append(ColumnSet(size=gn, columns=gcols, id=gguid,
+                                                     format_index=gcols.pop(-1, None)))
                 p = _num(root[i]) if i < len(root) else None
                 if p is not None and 0 <= p <= 1000000 and i + 2 * p < len(root):
                     row_group_map: dict = {}
@@ -1094,8 +1108,104 @@ def read_binary(source: Union[str, Path, bytes]) -> Document:
     if not doc.height:
         doc.height = max((r.index for r in doc.rows), default=-1) + 1
     doc.vg_rows = doc.height
+    _read_layout_blocks(doc)
     _canonicalize(doc)
     return doc
+
+
+def _read_layout_blocks(doc: Document) -> None:
+    """Expose the known parts of MOXCEL service records, retaining the originals."""
+    for slot, rec in zip(("leftHeader", "leftFooter", "centerHeader", "centerFooter",
+                          "rightHeader", "rightFooter"), doc.binary_root[7:13]):
+        if isinstance(rec, list) and len(rec) >= 2 and rec != [0, 0]:
+            cell = parse_cell(rec)
+            doc.headers[slot] = HeaderFooter(f=cell.f, tl=cell.tl, tfl=cell.tfl)
+
+    before = getattr(doc, "_raw_before_formats", [])
+    if len(before) >= 3:
+        area = before[2]
+        if isinstance(area, list) and area and area[0] in (1, 2, 3):
+            item = _named_from_body("", [1, area])
+            if item:
+                doc.print_area = item.area
+        if isinstance(before[1], list) and before[1] and isinstance(before[1][0], list):
+            settings = before[1][0]
+            keys = ("paper", "pageOrientation", "scale", "collate", "copies", "perPage",
+                    "topMargin", "leftMargin", "bottomMargin", "rightMargin", "headerSize",
+                    "footerSize", "fitToPage", "blackAndWhite", "printerName", "paperSource",
+                    "pageWidth", "pageHeight")
+            for idx, pair in zip(settings[2::2], settings[3::2]):
+                if (not isinstance(idx, int) or not 0 <= idx < len(keys)
+                        or not isinstance(pair, list) or len(pair) < 2):
+                    continue
+                val = pair[1]
+                if idx in (3, 12, 13):
+                    val = "true" if val == 1 else "false"
+                elif idx == 1:
+                    val = "Landscape" if val == 2 else "Portrait"
+                doc.print_settings[keys[idx]] = str(val)
+
+    tail = getattr(doc, "_raw_after_colors", [])
+    if tail and isinstance(tail[0], int) and 0 <= tail[0] < len(tail):
+        for i, rec in enumerate(tail[1:1 + tail[0]]):
+            if not isinstance(rec, list) or len(rec) < 8:
+                continue
+            pic = Picture(index=i)
+            if rec[1] == 1 and isinstance(rec[2], list) and len(rec[2]) > 1:
+                pic.ref = "uuid:" + str(rec[2][1])
+            elif (rec[1] == 3 and isinstance(rec[7], list) and rec[7]
+                  and isinstance(rec[7][0], list) and rec[7][0]):
+                atom = rec[7][0][0]
+                if isinstance(atom, Atom) and atom.text.startswith("#base64:"):
+                    try:
+                        pic.data = base64.b64decode("".join(atom.text[8:].split()), validate=True)
+                    except ValueError:
+                        pass  # retained verbatim in the service block
+                    pic.b64_trailing = atom.text.endswith("\n")
+                if rec[6] == 0:
+                    pic.t = False
+            doc.pictures.append(pic)
+
+    block = getattr(doc, "_raw_drawings", [])
+    if len(block) < 2 or not isinstance(block[1], int) or not 0 <= block[1] <= len(block) - 2:
+        return
+    pos = 2 + block[1]
+    sizes = ("RealSize", "Stretch", "Proportionally", "Tile", "AutoSize")
+    for z, rec in enumerate(block[2:pos], 1):
+        if (not isinstance(rec, list) or len(rec) < 14 or rec[1] != 5
+                or not isinstance(rec[0], list) or len(rec[0]) < 2
+                or not all(isinstance(n, int) for n in rec[2:14]) or not 0 <= rec[12] < len(sizes)):
+            continue
+        doc.drawings.append(Drawing(
+            id=rec[10], z_order=z, format_index=_num(rec[0][1]) or 0,
+            begin_column=rec[2], begin_row=rec[3], begin_column_offset=rec[4], begin_row_offset=rec[5],
+            end_column=rec[6], end_row=rec[7], end_column_offset=rec[8], end_row_offset=rec[9],
+            picture_index=rec[11], picture_size=sizes[rec[12]], auto_size=bool(rec[13])))
+    for groups in (doc.vg, doc.hg):
+        if pos >= len(block) or not isinstance(block[pos], int):
+            return
+        count = block[pos]
+        pos += 1
+        if count < 0 or pos + count * 2 > len(block):
+            return
+        for rec in block[pos:pos + count * 2:2]:
+            if (not isinstance(rec, list) or len(rec) < 6
+                    or not all(isinstance(n, int) for n in rec[:3])):
+                return
+            title = _loc_to_tl(rec[3]) if isinstance(rec[3], list) else None
+            groups.append(Group(b=rec[0], e=rec[1], t=title or None, o=False if rec[4] else None))
+            if groups is doc.vg:
+                doc.vg_levels = max(doc.vg_levels or 0, rec[2] + 1)
+        pos += count * 2
+    for breaks in (doc.vertical_page_breaks, doc.horizontal_page_breaks):
+        if pos >= len(block) or not isinstance(block[pos], int):
+            return
+        count = block[pos]
+        pos += 1
+        if not 0 <= count <= len(block) - pos:
+            return
+        breaks.extend(v for v in block[pos:pos + count] if isinstance(v, int))
+        pos += count
 
 
 def _canonicalize(doc: Document) -> None:
@@ -1125,6 +1235,8 @@ def _canonicalize(doc: Document) -> None:
         return remap[old_idx]
 
     for cs in doc.column_sets:
+        if cs.format_index:
+            cs.format_index = take(cs.format_index)
         for col in sorted(cs.columns):
             fi = cs.columns[col]
             if fi > 0:
@@ -1134,7 +1246,19 @@ def _canonicalize(doc: Document) -> None:
             row.f = take(row.f)
         for col, cell in row.cells:
             if cell.f:
+                # The empty language code can also hold literal text. Only
+                # parameter formats instruct 1C to interpret it as a name.
+                if (cell.parameter is not None and 0 < cell.f <= len(old_formats)
+                        and old_formats[cell.f - 1].fill_type in (None, "Text")):
+                    cell.tl = {"": cell.parameter, **(cell.tl or {})}
+                    cell.parameter = None
                 cell.f = take(cell.f)
+            if cell.note:
+                cell.note.format_index = take(cell.note.format_index)
+    for hf in doc.headers.values():
+        hf.f = take(hf.f)
+    for drawing in doc.drawings:
+        drawing.format_index = take(drawing.format_index)
     if doc.binary_default_format is not None:
         df = doc.binary_default_format
         key = df.key()
@@ -1302,7 +1426,7 @@ def write_binary(doc: Document, version: Optional[int] = None) -> bytes:
     main = doc.column_sets[0] if doc.column_sets else ColumnSet()
     extra = doc.column_sets[1:]
     def group_value(cs: ColumnSet) -> list:
-        pairs = []
+        pairs = [-1, take_fmt(cs.format_index)] if cs.format_index is not None else []
         for col in sorted(cs.columns):
             fi = cs.columns[col]
             bfi = take_fmt(fi) if fi else 0

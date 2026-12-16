@@ -17,7 +17,9 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
 
 from . import read_document, write_document, check_data, fill_document
-from .builder import Builder, document_to_dict
+from .builder import Builder
+from .json_export import export_document
+from .json_v2 import compare_documents, document_from_dict, export_path
 from .convert import from_xlsx, from_markdown, from_docx, from_html
 from . import parameters as P
 
@@ -183,16 +185,34 @@ def mxl_fill(path: str, output: str, values: Optional[dict] = None,
 
 
 @mcp.tool()
-def mxl_to_json(path: str) -> dict:
-    """Decompile a .mxl or Template.xml into the JSON DSL for editing."""
-    return document_to_dict(read_document(path))
+def mxl_to_json(path: str, mode: str = "full") -> dict:
+    """Export JSON v2. full keeps the model, compact is editable DSL, semantic is for search."""
+    return export_document(read_document(path), mode)
+
+
+@mcp.tool()
+def mxl_export(source: str, output: str, mode: str = "full") -> dict:
+    """Export one layout to a JSON file or a directory to a mirrored JSON tree."""
+    return export_path(source, output, mode)
+
+
+@mcp.tool()
+def mxl_from_db(database: str, path: str, mode: str = "semantic") -> dict:
+    """Read a template by internal meta_object.path from 1confdb-knw. No file writes."""
+    from . import read_confdb
+    return export_document(read_confdb(database, path), mode)
+
+
+@mcp.tool()
+def mxl_diff(before: str, after: str) -> dict:
+    """Compare two layouts by parameter, area, cell address and changed sections."""
+    return compare_documents(read_document(before), read_document(after))
 
 
 @mcp.tool()
 def mxl_from_json(spec: dict, output: str) -> dict:
-    """Compile a JSON DSL specification (as produced by mxl_to_json) to .mxl/.xml."""
-    b = Builder.from_dict(spec)
-    return _save(b.build(), output)
+    """Build .mxl/.xml from full or compact JSON v2, or a handwritten builder spec."""
+    return _save(document_from_dict(spec), output)
 
 
 @mcp.tool()
